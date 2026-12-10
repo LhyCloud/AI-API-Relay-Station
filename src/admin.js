@@ -850,7 +850,25 @@ function viewSettings(){
   var s=CFG.settings;
   var off=Number(s.resetOffsetMinutes||0);
   var fl=(s.failLimit===undefined?3:s.failLimit);
+  var dataBar='';
+  if(s.dataWritable===false){
+    dataBar='<div class="card" style="max-width:560px;border-color:#cf222e"><div class="card-b">'+
+      '<div style="color:#cf222e;font-weight:600">已停止写盘：'+esc(s.dataNote||'配置文件无法读取')+'</div>'+
+      '<div class="hint">为避免覆盖读不出来的数据，本进程不会保存任何改动。'+
+      '请把 relay-data.json 改名备份后重启程序。</div></div></div>';
+  }else if(s.dataNote){
+    dataBar='<div class="card" style="max-width:560px;border-color:#d4a72c"><div class="card-b">'+
+      '<div style="color:#9a6700;font-weight:600">数据已自动恢复：'+esc(s.dataNote)+'</div>'+
+      '<div class="hint">损坏的原文件保留在同目录的 relay-data.json.broken-*.json，核对无误后可自行删除。</div>'+
+      '</div></div>';
+  }else if(s.saveError){
+    dataBar='<div class="card" style="max-width:560px;border-color:#d4a72c"><div class="card-b">'+
+      '<div style="color:#9a6700;font-weight:600">上次保存失败：'+esc(s.saveError)+'</div>'+
+      '<div class="hint">程序正在按 5 秒一次自动重试；关掉占用该文件的程序（杀毒、同步盘、编辑器）即可恢复。</div>'+
+      '</div></div>';
+  }
   return '<div class="pagehead"><div><h2>设置</h2><div class="sub">服务端口、面板名称、访问范围、熔断与重置规则、管理密码</div></div></div>'+
+   dataBar+
    '<div class="card" style="max-width:560px"><div class="card-h">基础设置</div><div class="card-b">'+
      '<div class="form-row"><label>监听端口</label>'+
        '<input type="number" id="s_port" min="1" max="65535" value="'+s.port+'">'+

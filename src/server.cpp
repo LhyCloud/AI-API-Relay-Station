@@ -708,6 +708,11 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
         st.set("failLimit", json::Value::integer(cfg.settings.failLimit));
         st.set("resetOffsetMinutes", json::Value::integer(cfg.settings.resetOffsetMinutes));
         st.set("passwordSet", json::Value::boolean(!cfg.settings.adminHash.empty()));
+        // 数据安全状态：加载时是否发生过恢复/损坏、当前还能不能写盘
+        st.set("dataNote", json::Value::str(store.loadNote()));
+        st.set("dataWritable", json::Value::boolean(store.writable()));
+        std::string saveErr = store.lastSaveError();
+        st.set("saveError", json::Value::str(saveErr));
         root.set("settings", st);
         json::Value groups = json::Value::array();
         for (std::size_t i = 0; i < cfg.groups.size(); ++i) {
@@ -1056,6 +1061,11 @@ void serverRun(Store& store) {
         }
 
         logLine("服务已启动： http://127.0.0.1:" + std::to_string(port) + "/  (API 入口 /v1)");
+        {
+            std::string note = store.loadNote();
+            if (!note.empty()) logLine("数据提示：" + note);
+            if (!store.writable()) logLine("数据保护：当前禁止写盘，改动不会保存");
+        }
 
         while (!g_stop.load() && !g_rebind.load()) {
             fd_set fds;

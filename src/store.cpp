@@ -106,24 +106,38 @@ User userFromJson(const json::Value& o) {
 
 std::string makeId(const std::string& prefix) { return prefix + util::randomHex(6); }
 
+bool parsesAsConfig(const std::string& text) {
+    json::Value v;
+    std::string err;
+    if (!json::Value::parse(text, v, &err)) return false;
+    return v.isObject();
+}
+
+bool hasAnyData(const std::string& text) {
+    json::Value v;
+    std::string err;
+    if (!json::Value::parse(text, v, &err) || !v.isObject()) return false;
+    return v.get("groups").size() > 0 || v.get("users").size() > 0;
+}
+
+std::string fileNameOf(const std::string& path) {
+    std::size_t pos = path.find_last_of("\\/");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
 } // namespace
 
-bool Store::load(const std::string& path) {
-    std::lock_guard<std::mutex> lock(mu_);
-    path_ = path;
-    bool ok = false;
-    std::string text = util::readFile(path, &ok);
-    if (!ok || text.empty()) {
-        cfg_.settings.adminSalt = util::randomHex(16);
-        cfg_.settings.adminHash = util::kdfHash(cfg_.settings.adminSalt, "admin");
-        dirty_ = true;
-        return false;
-    }
+void Store::seedDefaultsLocked() {
+    cfg_.settings.adminSalt = util::randomHex(16);
+    cfg_.settings.adminHash = util::kdfHash(cfg_.settings.adminSalt, "admin");
+    bumpLocked();
+}
+
+bool Store::parseLocked(const std::string& text) {
     json::Value root;
     std::string err;
-    if (!json::Value::parse(text, root, &err)) {
-        return false;
-    }
+    if (!json::Value::parse(text, root, &err)) return false;
+    if (!root.isObject()) return false;
     const json::Value& st = root.get("settings");
     bool needRehash = false;
     if (st.isObject()) {
@@ -166,7 +180,7 @@ bool Store::load(const std::string& path) {
         cfg_.settings.adminHash = util::kdfHash(cfg_.settings.adminSalt, "admin");
         needRehash = true;
     }
-    if (needRehash) dirty_ = true;
+    if (needRehash) bumpLocked();
     const json::Value& groups = root.get("groups");
     cfg_.groups.clear();
     for (std::size_t i = 0; i < groups.size(); ++i) cfg_.groups.push_back(groupFromJson(groups.at(i)));
@@ -210,7 +224,7 @@ bool Store::load(const std::string& path) {
     if (!apiFailDay_.empty() && apiFailDay_ != today) {
         apiFailDay_ = today;
         if (!apiFails_.empty()) apiFails_.clear();
-        dirty_ = true;
+        bumpLocked();
     }
     failStats_.clear();
     const json::Value& failStats = root.get("failStats");
@@ -225,6 +239,143 @@ bool Store::load(const std::string& path) {
     return true;
 }
 
+// 把损坏的文件改名保留（绝不删除、也不覆盖），返回新路径；失败返回空串
+std::string Store::preserveBrokenLocked(const std::string& from, const std::string& tag) {
+    if (!util::fileExists(from)) return std::string();
+    std::string ts = util::timeString(util::nowSeconds());
+    std::string digits;
+    for (std::size_t i = 0; i < ts.size(); ++i) {
+        char c = ts[i];
+        if (c >= '0' && c <= '9') digits.push_back(c);
+    }
+    std::string to = path_ + ".broken-" + digits + (tag.empty() ? std::string() : "-" + tag) + ".json";
+    for (int n = 2; n < 100 && util::fileExists(to); ++n) {
+        to = path_ + ".broken-" + digits + "-" + std::to_string(n) +
+             (tag.empty() ? std::string() : "-" + tag) + ".json";
+    }
+    if (!util::moveFile(from, to)) return std::string();
+    return to;
+}
+
+LoadResult Store::load(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    path_ = path;
+    const std::string bakPath = path + ".bak";
+    const std::string tmpPath = path + ".tmp";
+
+    bool mainExists = util::fileExists(path);
+    bool mainRead = false;
+    std::string mainText = util::readFile(path, &mainRead);
+
+    // 存在但读不出来：可能被别的进程独占，这时绝不能写盘覆盖
+    if (mainExists && !mainRead) {
+        writeAllowed_ = false;
+        seedDefaultsLocked();
+        loadNote_ = "配置文件无法读取（可能被其他程序占用），已停止写盘以免覆盖";
+        return LoadResult::Failed;
+    }
+
+    if (mainExists && !mainText.empty() && parsesAsConfig(mainText)) {
+        unsigned long long before = gen_;
+        if (parseLocked(mainText)) {
+            savedGen_ = before;      // 读进来的内容不算脏；解析期间的补丁仍算脏
+            writeAllowed_ = true;
+            loadNote_.clear();
+            return LoadResult::Ok;
+        }
+    }
+
+    // 主文件缺失/为空/解析失败：先看临时文件（上次保存的最新内容），再看备份
+    struct Cand {
+        std::string path;
+        std::string text;
+        std::string label;
+    };
+    std::vector<Cand> cands;
+    {
+        bool ok = false;
+        std::string t = util::readFile(tmpPath, &ok);
+        if (ok && !t.empty() && parsesAsConfig(t)) {
+            Cand c;
+            c.path = tmpPath;
+            c.text = t;
+            c.label = "临时文件";
+            cands.push_back(c);
+        }
+    }
+    {
+        bool ok = false;
+        std::string t = util::readFile(bakPath, &ok);
+        if (ok && !t.empty() && parsesAsConfig(t)) {
+            Cand c;
+            c.path = bakPath;
+            c.text = t;
+            c.label = "备份";
+            cands.push_back(c);
+        }
+    }
+    std::size_t pick = cands.size();
+    for (std::size_t i = 0; i < cands.size(); ++i) {
+        if (hasAnyData(cands[i].text)) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick == cands.size() && !cands.empty()) pick = 0;
+
+    if (pick < cands.size()) {
+        std::string preserved;
+        if (mainExists) {
+            preserved = preserveBrokenLocked(path, "broken");
+            if (preserved.empty()) {
+                writeAllowed_ = false;
+                seedDefaultsLocked();
+                loadNote_ = "配置文件损坏且无法另存，已停止写盘以免覆盖";
+                return LoadResult::Failed;
+            }
+        }
+        if (!parseLocked(cands[pick].text)) {
+            writeAllowed_ = false;
+            seedDefaultsLocked();
+            loadNote_ = "配置文件损坏且无法恢复，已停止写盘以免覆盖";
+            return LoadResult::Failed;
+        }
+        bumpLocked();            // 让主文件按恢复出来的内容重写
+        writeAllowed_ = true;
+        if (mainExists) {
+            loadNote_ = "配置文件" + std::string(mainText.empty() ? "是空的" : "已损坏") +
+                        "，已从" + cands[pick].label + "恢复；原文件保留为 " +
+                        fileNameOf(preserved);
+        } else {
+            loadNote_ = "上次的保存没有完成，已从" + cands[pick].label + "恢复";
+        }
+        return LoadResult::Recovered;
+    }
+
+    if (mainExists) {
+        // 主文件与备份都不可用：把坏文件全部改名保留，然后以空配置启动
+        std::string preserved = preserveBrokenLocked(path, "broken");
+        if (preserved.empty()) {
+            writeAllowed_ = false;
+            seedDefaultsLocked();
+            loadNote_ = "配置文件损坏且无法另存，已停止写盘以免覆盖";
+            return LoadResult::Failed;
+        }
+        preserveBrokenLocked(bakPath, "badbak");
+        preserveBrokenLocked(tmpPath, "badtmp");
+        seedDefaultsLocked();
+        loadNote_ = "配置文件无法解析，原文件已保留为 " + fileNameOf(preserved) +
+                    "；当前以空配置启动，请从该文件里手工抢救数据";
+        return LoadResult::Corrupt;
+    }
+
+    // 全新安装（既没有主文件，也没有可用的临时文件/备份）
+    seedDefaultsLocked();
+    loadNote_.clear();
+    writeAllowed_ = true;
+    return LoadResult::Created;
+}
+
 bool Store::save() {
     static std::mutex saveMu;
     std::lock_guard<std::mutex> saveLock(saveMu);
@@ -235,6 +386,8 @@ bool Store::save() {
     std::map<std::string, long long> failStats;
     std::string apiFailDay;
     std::string path;
+    unsigned long long gen = 0;
+    bool allowed = true;
     {
         std::lock_guard<std::mutex> lock(mu_);
         rollFailDayLocked();
@@ -245,8 +398,18 @@ bool Store::save() {
         failStats = failStats_;
         apiFailDay = apiFailDay_;
         path = path_;
-        dirty_ = false;
+        gen = gen_;
+        allowed = writeAllowed_;
     }
+    if (!allowed) {
+        // 读到的数据没能解析成功时，宁可不写，也不能把原文件覆盖掉
+        std::lock_guard<std::mutex> lock(mu_);
+        saveError_ = loadNote_.empty() ? std::string("配置文件处于保护状态，已停止写盘")
+                                       : loadNote_;
+        return false;
+    }
+    if (path.empty()) return false;
+
     json::Value root = json::Value::object();
     json::Value st = json::Value::object();
     st.set("port", json::Value::integer(cfg.settings.port));
@@ -322,15 +485,34 @@ bool Store::save() {
     }
     root.set("failStats", fst);
     std::string text = root.dump(2);
-    bool ok = util::writeFile(path, text);
-    if (ok) {
+    std::string err;
+    bool ok = util::writeFileDurable(path, text, &err);
+    {
         std::lock_guard<std::mutex> lock(mu_);
-        dirty_ = false;
+        if (ok) {
+            savedGen_ = gen;             // 只清掉这份快照里的修改，期间新增的修改仍然算脏
+            saveError_.clear();
+        } else {
+            saveError_ = err.empty() ? std::string("写入失败") : err;
+        }
+    }
+    if (!ok) {
+        logLine("数据保存失败：" + saveError_ + "（下次自动重试）");
     }
     return ok;
 }
 
 void Store::flush() { save(); }
+
+std::string Store::loadNote() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return loadNote_;
+}
+
+std::string Store::lastSaveError() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return saveError_;
+}
 
 Config Store::snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -344,7 +526,12 @@ int Store::port() const {
 
 bool Store::isDirty() const {
     std::lock_guard<std::mutex> lock(mu_);
-    return dirty_;
+    return gen_ != savedGen_;
+}
+
+bool Store::writable() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return writeAllowed_;
 }
 
 bool Store::isBlacklisted(const std::string& ip) const {
@@ -361,7 +548,7 @@ void Store::setIpLists(const std::vector<std::string>& whitelist,
     std::lock_guard<std::mutex> lock(mu_);
     cfg_.settings.ipWhitelist = whitelist;
     cfg_.settings.ipBlacklist = blacklist;
-    dirty_ = true;
+    bumpLocked();
 }
 
 bool Store::findUserByKey(const std::string& key, User& out) const {
@@ -398,14 +585,14 @@ void Store::recordUsage(const std::string& userId, const std::string& model,
     b.prompt += prompt;
     b.completion += completion;
     b.requests += 1;
-    dirty_ = true;
+    bumpLocked();
 }
 
 void Store::recordApiUsage(const std::string& apiId, long long tokens) {
     if (apiId.empty() || tokens <= 0) return;
     std::lock_guard<std::mutex> lock(mu_);
     apiUsage_[apiId + "|" + dayKeyLocked()] += tokens;
-    dirty_ = true;
+    bumpLocked();
 }
 
 long long Store::apiUsedToday(const std::string& apiId) const {
@@ -446,7 +633,7 @@ void Store::rollFailDayLocked() {
     apiFailDay_ = today;
     if (!apiFails_.empty()) {
         apiFails_.clear();
-        dirty_ = true;
+        bumpLocked();
     }
 }
 
@@ -471,7 +658,7 @@ int Store::recordApiFailure(const std::string& apiId, const std::string& model) 
     int& n = apiFails_[apiId];
     if (n < 999) n++;
     if (!model.empty()) failStats_[dayKeyLocked() + "|" + apiId + "|" + model] += 1;
-    dirty_ = true;
+    bumpLocked();
     return n;
 }
 
@@ -482,7 +669,7 @@ void Store::recordApiSuccess(const std::string& apiId) {
     std::map<std::string, int>::iterator it = apiFails_.find(apiId);
     if (it == apiFails_.end()) return;
     apiFails_.erase(it);
-    dirty_ = true;
+    bumpLocked();
 }
 
 void Store::resetApiFails(const std::string& apiId) {
@@ -496,7 +683,7 @@ void Store::resetApiFails(const std::string& apiId) {
         if (it == apiFails_.end()) return;
         apiFails_.erase(it);
     }
-    dirty_ = true;
+    bumpLocked();
 }
 
 

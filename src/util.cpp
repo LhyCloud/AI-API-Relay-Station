@@ -142,19 +142,71 @@ std::string readFile(const std::string& path, bool* ok) {
 }
 
 bool writeFile(const std::string& path, const std::string& data) {
-    std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp.c_str(), std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        f.write(data.data(), (std::streamsize)data.size());
-        f.flush();
-        if (!f) return false;
-    }
-    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileA(tmp.c_str());
+    return writeFileDurable(path, data, nullptr);
+}
+
+// 落盘的原子写：临时文件写完先 FlushFileBuffers，再保留一份 .bak，最后原子替换。
+// 任何一步失败都不动原文件，临时文件留在原地，下次启动可以从它恢复。
+bool writeFileDurable(const std::string& path, const std::string& data, std::string* err) {
+    const std::string tmp = path + ".tmp";
+    const std::string bak = path + ".bak";
+    HANDLE h = CreateFileA(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err) *err = "无法创建临时文件（错误码 " + std::to_string((long long)GetLastError()) + "）";
         return false;
     }
-    return true;
+    const char* p = data.data();
+    std::size_t left = data.size();
+    bool ok = true;
+    while (left > 0) {
+        DWORD chunk = (DWORD)(left > (1u << 20) ? (1u << 20) : left);
+        DWORD wrote = 0;
+        if (!WriteFile(h, p, chunk, &wrote, nullptr) || wrote == 0) { ok = false; break; }
+        p += wrote;
+        left -= wrote;
+    }
+    if (ok && !FlushFileBuffers(h)) ok = false;
+    CloseHandle(h);
+    if (!ok) {
+        if (err) *err = "写入临时文件失败（错误码 " + std::to_string((long long)GetLastError()) + "）";
+        return false;
+    }
+    // 备份现有文件；失败不算致命（首次运行没有旧文件也是正常）
+    if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        CopyFileA(path.c_str(), bak.c_str(), FALSE);
+    }
+    for (int i = 0; i < 25; ++i) {
+        if (MoveFileExA(tmp.c_str(), path.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ||
+            e == ERROR_LOCK_VIOLATION || e == ERROR_BUSY) {
+            Sleep(40);   // 杀毒软件/索引器短暂占用，重试
+            continue;
+        }
+        if (err) *err = "替换文件失败（错误码 " + std::to_string((long long)e) + "）";
+        return false;   // 保留 .tmp 供下次启动恢复
+    }
+    if (err) *err = "替换文件失败：目标文件被占用";
+    return false;       // 保留 .tmp 供下次启动恢复
+}
+
+bool fileExists(const std::string& path) {
+    return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+bool moveFile(const std::string& from, const std::string& to) {
+    if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    for (int i = 0; i < 10; ++i) {
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION) break;
+        Sleep(40);
+        if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    }
+    return false;
 }
 
 std::string urlDecode(const std::string& s) {

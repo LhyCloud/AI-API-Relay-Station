@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <utility>
 
-#define RELAY_VERSION "0.0.1"
+#define RELAY_VERSION "0.0.2"
 
 /* ------------------------------------------------------------------ */
 /* json                                                               */
@@ -107,6 +107,9 @@ std::string timeString(long long ts);
 std::string exeDir();
 std::string readFile(const std::string& path, bool* ok = nullptr);
 bool writeFile(const std::string& path, const std::string& data);
+bool writeFileDurable(const std::string& path, const std::string& data, std::string* err);
+bool fileExists(const std::string& path);
+bool moveFile(const std::string& from, const std::string& to);
 std::string urlDecode(const std::string& s);
 
 long long estimateTokens(const std::string& text);
@@ -192,11 +195,22 @@ struct UsageBucket {
     long long requests = 0;
 };
 
+// 加载结果：决定启动时能不能写盘、要不要给出恢复提示
+enum class LoadResult {
+    Ok,        // 正常读取
+    Created,   // 没有配置文件，已建默认
+    Recovered, // 主文件损坏/缺失，已从 .tmp 或 .bak 恢复
+    Corrupt,   // 主文件与备份都坏，坏文件已另存副本，以空配置启动
+    Failed     // 读不到或无法另存，禁止写盘以免覆盖
+};
+
 class Store {
 public:
-    bool load(const std::string& path);
+    LoadResult load(const std::string& path);
     bool save();
     void flush();
+    std::string loadNote() const;
+    std::string lastSaveError() const;
 
     Config snapshot() const;
     bool apply(const json::Value& in, std::string& err);
@@ -222,6 +236,7 @@ public:
 
     int port() const;
     bool isDirty() const;
+    bool writable() const;
     bool isBlacklisted(const std::string& ip) const;
     void setIpLists(const std::vector<std::string>& whitelist,
                     const std::vector<std::string>& blacklist);
@@ -229,6 +244,10 @@ public:
 private:
     void rollFailDayLocked();
     std::string dayKeyLocked() const;
+    bool parseLocked(const std::string& text);
+    void seedDefaultsLocked();
+    void bumpLocked() { ++gen_; }
+    std::string preserveBrokenLocked(const std::string& from, const std::string& tag);
 
     mutable std::mutex mu_;
     Config cfg_;
@@ -238,7 +257,12 @@ private:
     std::map<std::string, int> apiFails_;        // apiId -> 当日连续异常次数
     std::string apiFailDay_;                     // 计数所属日界
     std::string path_;
-    bool dirty_ = false;
+    // 脏标记用代际计数：写盘期间发生的修改不会被误清
+    unsigned long long gen_ = 0;
+    unsigned long long savedGen_ = 0;
+    bool writeAllowed_ = true;   // Failed 状态下禁止写盘，避免覆盖无法解析的数据
+    std::string loadNote_;
+    std::string saveError_;
 };
 
 /* ------------------------------------------------------------------ */

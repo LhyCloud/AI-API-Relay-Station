@@ -247,7 +247,7 @@ bool Store::apply(const json::Value& in, std::string& err) {
             if (apiId.empty() || liveApis.find(apiId) == liveApis.end()) it = failStats_.erase(it);
             else ++it;
         }
-        dirty_ = true;
+        bumpLocked();
     }
     return true;
 }
