@@ -155,7 +155,7 @@ std::string joinUrl(const Url& u, const std::string& suffix) {
 
 RelayOutcome relayUpstream(SOCKET client, const std::string& method, const std::string& targetPath,
                            const std::string& query, const std::string& body,
-                           const ApiEndpoint& api, bool streamMode, bool deferSend) {
+                           const Upstream& api, bool streamMode, bool deferSend) {
     RelayOutcome out;
     Url u;
     if (!parseUrl(api.baseUrl, u)) {

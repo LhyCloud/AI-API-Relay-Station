@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <utility>
 
-#define RELAY_VERSION "0.0.2"
+#define RELAY_VERSION "0.1.0"
 
 /* ------------------------------------------------------------------ */
 /* json                                                               */
@@ -137,22 +137,30 @@ bool updateApply(std::string& err, std::string& note);
 // 上游连续异常熔断阈值的默认值（可在面板设置；0 表示不熔断、失败立即顺延重试一次）
 const int kDefaultFailLimit = 3;
 
-struct ApiEndpoint {
+// 模型上游：一个实际提供 OpenAI 兼容服务的 API（基础地址 + 密钥 + 每日限额）。
+// 上游本身不勾选模型、不设置对外名称与提示词，这些都在「模型分组」里做。
+struct Upstream {
     std::string id;
     std::string name;
     std::string baseUrl;
     std::string apiKey;
-    std::vector<std::string> models;     // 已勾选（对外可用）的模型（上游名）
-    std::vector<std::string> available;  // 上次从上游拉取到的完整模型列表
-    std::map<std::string, std::string> alias;  // 上游模型名 -> 对外名称（不含分组前缀）
+    std::vector<std::string> available;  // 从上游拉取到的完整模型列表
     double dailyLimitM = 0;              // 每日限额，单位 M tokens，0 表示不限
+};
+
+// 分组选中的一个上游模型。name 是“对外名称”（不含分组前缀），留空表示与上游模型同名。
+struct GroupModel {
+    std::string upstreamId;  // 所属上游 id（必须在分组的 upstreamIds 里）
+    std::string model;       // 上游模型名
+    std::string name;        // 对外名称（不含分组前缀）；空 = 与上游模型同名
 };
 
 struct Group {
     std::string id;
     std::string name;
     std::string prefix;
-    std::vector<ApiEndpoint> apis;
+    std::vector<std::string> upstreamIds;  // 组内上游，顺序即故障切换优先级
+    std::vector<GroupModel> models;        // 选中的上游模型（带对外名称）
 };
 
 struct User {
@@ -180,10 +188,19 @@ struct Settings {
     int resetOffsetMinutes = 0;            // 每日额度/异常的重置时间偏移（相对北京时间 0 点）
 };
 
+// 单个模型的 system 提示词替换规则（只动 system 消息文本；tools / tool 消息一律原样转发）
+struct PromptRule {
+    std::string model;     // 对外模型名（带分组前缀，如 WB/deepseek-chat）；"*" 表示全部模型
+    std::string find;      // 查找文本；留空 = 整段替换 system 消息
+    std::string replace;   // 替换为（find 非空时可留空表示删除）
+};
+
 struct Config {
     Settings settings;
+    std::vector<Upstream> upstreams;
     std::vector<Group> groups;
     std::vector<User> users;
+    std::vector<PromptRule> promptRules;
 };
 
 struct UsageBucket {
@@ -309,7 +326,7 @@ struct RelayOutcome {
 
 RelayOutcome relayUpstream(SOCKET client, const std::string& method, const std::string& targetPath,
                            const std::string& query, const std::string& body,
-                           const ApiEndpoint& api, bool streamMode,
+                           const Upstream& api, bool streamMode,
                            bool deferSend = false);
 
 bool testUpstream(const std::string& baseUrl, const std::string& apiKey, int& status, std::string& info);

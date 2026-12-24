@@ -47,6 +47,7 @@ bool Store::apply(const json::Value& in, std::string& err) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         next.settings = cfg_.settings;
+        next.promptRules = cfg_.promptRules;   // 老面板不提交该字段时保持原样
     }
     const json::Value& st = in.get("settings");
     if (st.isObject()) {
@@ -103,10 +104,54 @@ bool Store::apply(const json::Value& in, std::string& err) {
         next.settings.adminHash = util::kdfHash(next.settings.adminSalt, "admin");
     }
 
+    // 模型上游（顶层）：基础地址 + 密钥 + 模型清单 + 每日限额
+    std::set<std::string> upstreamIds;
+    if (in.has("upstreams") && !in.get("upstreams").isArray()) {
+        err = "模型上游格式错误（应为数组）";
+        return false;
+    }
+    const json::Value& ups = in.get("upstreams");
+    if (ups.size() > 200) {
+        err = "模型上游最多 200 个";
+        return false;
+    }
+    for (std::size_t i = 0; i < ups.size(); ++i) {
+        const json::Value& uj = ups.at(i);
+        if (!uj.isObject()) {
+            err = "第 " + std::to_string((long long)i + 1) + " 个模型上游格式错误";
+            return false;
+        }
+        Upstream u;
+        u.name = util::trim(uj.get("name").asString());
+        u.baseUrl = cleanUrl(uj.get("baseUrl").asString());
+        u.apiKey = util::trim(uj.get("apiKey").asString());
+        if (u.baseUrl.empty()) {
+            err = "模型上游「" + (u.name.empty() ? std::to_string((long long)i + 1) : u.name) + "」缺少基础地址";
+            return false;
+        }
+        if (u.name.empty()) u.name = u.baseUrl;
+        u.id = util::trim(uj.get("id").asString());
+        if (u.id.empty() || upstreamIds.count(u.id)) u.id = uniqueId(upstreamIds, "u");
+        else upstreamIds.insert(u.id);
+        const json::Value& av = uj.get("available");
+        std::set<std::string> seen;
+        for (std::size_t m = 0; m < av.size(); ++m) {
+            std::string name = util::trim(av.at(m).asString());
+            if (!name.empty() && seen.insert(name).second) u.available.push_back(name);
+        }
+        double lim = uj.get("dailyLimitM").asNumber(0.0);
+        if (lim > 0) u.dailyLimitM = lim;
+        next.upstreams.push_back(u);
+    }
+
     std::set<std::string> groupIds;
     const json::Value& groups = in.get("groups");
     for (std::size_t i = 0; i < groups.size(); ++i) {
         const json::Value& gj = groups.at(i);
+        if (!gj.isObject()) {
+            err = "第 " + std::to_string((long long)i + 1) + " 个分组格式错误";
+            return false;
+        }
         Group g;
         g.name = util::trim(gj.get("name").asString());
         if (g.name.empty()) {
@@ -120,54 +165,38 @@ bool Store::apply(const json::Value& in, std::string& err) {
         if (g.prefix.empty()) g.prefix = g.name + "/";
         if (g.prefix[g.prefix.size() - 1] != '/') g.prefix += "/";
 
-        std::set<std::string> apiIds;
-        const json::Value& apis = gj.get("apis");
-        for (std::size_t k = 0; k < apis.size(); ++k) {
-            const json::Value& aj = apis.at(k);
-            ApiEndpoint a;
-            a.name = util::trim(aj.get("name").asString());
-            a.baseUrl = cleanUrl(aj.get("baseUrl").asString());
-            a.apiKey = util::trim(aj.get("apiKey").asString());
-            if (a.baseUrl.empty()) {
-                err = "分组「" + g.name + "」中存在空的 API 地址";
+        // 组内上游（顺序即故障切换优先级）
+        std::set<std::string> gups;
+        const json::Value& uids = gj.get("upstreamIds");
+        for (std::size_t k = 0; k < uids.size(); ++k) {
+            std::string uid = util::trim(uids.at(k).asString());
+            if (uid.empty() || !upstreamIds.count(uid) || !gups.insert(uid).second) continue;
+            g.upstreamIds.push_back(uid);
+        }
+        // 选中的上游模型 + 对外名称
+        std::set<std::string> modelKeys;
+        const json::Value& ms = gj.get("models");
+        for (std::size_t k = 0; k < ms.size(); ++k) {
+            const json::Value& mo = ms.at(k);
+            if (!mo.isObject()) continue;
+            GroupModel gm;
+            gm.upstreamId = util::trim(mo.get("upstreamId").asString());
+            gm.model = util::trim(mo.get("model").asString());
+            gm.name = util::trim(mo.get("name").asString());
+            if (gm.upstreamId.empty() || gm.model.empty()) continue;
+            if (!upstreamIds.count(gm.upstreamId)) continue;
+            if (!gups.count(gm.upstreamId)) {
+                gups.insert(gm.upstreamId);
+                g.upstreamIds.push_back(gm.upstreamId);
+            }
+            if (gm.name == gm.model) gm.name.clear();
+            if (gm.name.size() > 200) {
+                err = "分组「" + g.name + "」中模型「" + gm.model + "」的对外名称过长";
                 return false;
             }
-            if (a.name.empty()) a.name = a.baseUrl;
-            a.id = util::trim(aj.get("id").asString());
-            if (a.id.empty() || apiIds.count(a.id)) a.id = uniqueId(apiIds, "a");
-            else apiIds.insert(a.id);
-            const json::Value& ms = aj.get("models");
-            std::set<std::string> selected;
-            for (std::size_t m = 0; m < ms.size(); ++m) {
-                std::string name = util::trim(ms.at(m).asString());
-                if (!name.empty() && selected.insert(name).second) a.models.push_back(name);
-            }
-            const json::Value& av = aj.get("available");
-            std::set<std::string> seen;
-            for (std::size_t m = 0; m < av.size(); ++m) {
-                std::string name = util::trim(av.at(m).asString());
-                if (!name.empty() && seen.insert(name).second) a.available.push_back(name);
-            }
-            for (std::size_t m = 0; m < a.models.size(); ++m) {
-                if (seen.insert(a.models[m]).second) a.available.push_back(a.models[m]);
-            }
-            const json::Value& al = aj.get("alias");
-            if (al.isObject()) {
-                const std::vector<std::pair<std::string, json::Value>>& items = al.items();
-                for (std::size_t m = 0; m < items.size(); ++m) {
-                    const std::string& up = items[m].first;
-                    std::string as = util::trim(items[m].second.asString());
-                    if (as.empty() || as == up) continue;
-                    bool listed = false;
-                    for (std::size_t q = 0; q < a.models.size(); ++q) {
-                        if (a.models[q] == up) { listed = true; break; }
-                    }
-                    if (listed) a.alias[up] = as;
-                }
-            }
-            double lim = aj.get("dailyLimitM").asNumber(0.0);
-            if (lim > 0) a.dailyLimitM = lim;
-            g.apis.push_back(a);
+            std::string key = gm.upstreamId + "\n" + gm.model;
+            if (!modelKeys.insert(key).second) continue;
+            g.models.push_back(gm);
         }
         next.groups.push_back(g);
     }
@@ -210,6 +239,46 @@ bool Store::apply(const json::Value& in, std::string& err) {
         next.users.push_back(u);
     }
 
+    // 提示词替换规则（顶层 promptRules 数组）：按模型配置 system 消息的查找/替换
+    if (in.has("promptRules")) {
+        const json::Value& pr = in.get("promptRules");
+        if (!pr.isArray()) {
+            err = "提示词替换规则格式错误（应为数组）";
+            return false;
+        }
+        if (pr.size() > 200) {
+            err = "提示词替换规则最多 200 条";
+            return false;
+        }
+        next.promptRules.clear();
+        for (std::size_t i = 0; i < pr.size(); ++i) {
+            const json::Value& r = pr.at(i);
+            if (!r.isObject()) {
+                err = "第 " + std::to_string((long long)i + 1) + " 条提示词替换规则格式错误";
+                return false;
+            }
+            PromptRule rule;
+            rule.model = util::trim(r.get("model").asString());
+            rule.find = r.get("find").asString();
+            rule.replace = r.get("replace").asString();
+            const std::string tag = "第 " + std::to_string((long long)i + 1) + " 条提示词替换规则";
+            if (rule.model.empty()) {
+                err = tag + "缺少模型名（填 * 表示全部模型）";
+                return false;
+            }
+            if (rule.model.size() > 200) {
+                err = tag + "的模型名过长";
+                return false;
+            }
+            if (rule.find.empty() && rule.replace.empty()) continue;   // 空规则忽略
+            if (rule.find.size() > 65536 || rule.replace.size() > 65536) {
+                err = tag + "的内容过长（单条最多 64 KB）";
+                return false;
+            }
+            next.promptRules.push_back(rule);
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(mu_);
         cfg_ = next;
@@ -220,12 +289,10 @@ bool Store::apply(const json::Value& in, std::string& err) {
             if (keep.find(it->second.userId) == keep.end()) it = usage_.erase(it);
             else ++it;
         }
-        // 删除 API 时同步删除其每日用量
+        // 删除上游时同步删除其每日用量
         std::set<std::string> liveApis;
-        for (std::size_t i = 0; i < cfg_.groups.size(); ++i) {
-            for (std::size_t k = 0; k < cfg_.groups[i].apis.size(); ++k) {
-                liveApis.insert(cfg_.groups[i].apis[k].id);
-            }
+        for (std::size_t i = 0; i < cfg_.upstreams.size(); ++i) {
+            liveApis.insert(cfg_.upstreams[i].id);
         }
         for (std::map<std::string, long long>::iterator it = apiUsage_.begin(); it != apiUsage_.end();) {
             std::size_t bar = it->first.find('|');
@@ -623,16 +690,21 @@ json::Value Store::stats(int days, int offsetDays) const {
         json::Value aarr = json::Value::array();
         for (std::size_t k = 0; k < order.size(); ++k) {
             std::string name, group;
-            for (std::size_t gi = 0; gi < cfg_.groups.size() && name.empty(); ++gi) {
-                for (std::size_t ai = 0; ai < cfg_.groups[gi].apis.size(); ++ai) {
-                    if (cfg_.groups[gi].apis[ai].id == order[k].second) {
-                        name = cfg_.groups[gi].apis[ai].name;
+            for (std::size_t ui = 0; ui < cfg_.upstreams.size(); ++ui) {
+                if (cfg_.upstreams[ui].id == order[k].second) {
+                    name = cfg_.upstreams[ui].name;
+                    break;
+                }
+            }
+            if (name.empty()) continue;   // 上游已删除
+            for (std::size_t gi = 0; gi < cfg_.groups.size() && group.empty(); ++gi) {
+                for (std::size_t ui = 0; ui < cfg_.groups[gi].upstreamIds.size(); ++ui) {
+                    if (cfg_.groups[gi].upstreamIds[ui] == order[k].second) {
                         group = cfg_.groups[gi].name;
                         break;
                     }
                 }
             }
-            if (name.empty()) continue;   // API 已删除
             json::Value aj = json::Value::object();
             aj.set("id", json::Value::str(order[k].second));
             aj.set("name", json::Value::str(name));

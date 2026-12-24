@@ -6,23 +6,15 @@
 
 namespace {
 
-json::Value toJson(const ApiEndpoint& a) {
+json::Value toJson(const Upstream& a) {
     json::Value o = json::Value::object();
     o.set("id", json::Value::str(a.id));
     o.set("name", json::Value::str(a.name));
     o.set("baseUrl", json::Value::str(a.baseUrl));
     o.set("apiKey", json::Value::str(a.apiKey));
-    json::Value ms = json::Value::array();
-    for (std::size_t i = 0; i < a.models.size(); ++i) ms.push(json::Value::str(a.models[i]));
-    o.set("models", ms);
     json::Value av = json::Value::array();
     for (std::size_t i = 0; i < a.available.size(); ++i) av.push(json::Value::str(a.available[i]));
     o.set("available", av);
-    json::Value al = json::Value::object();
-    for (std::map<std::string, std::string>::const_iterator it = a.alias.begin(); it != a.alias.end(); ++it) {
-        al.set(it->first, json::Value::str(it->second));
-    }
-    o.set("alias", al);
     o.set("dailyLimitM", json::Value::number(a.dailyLimitM));
     return o;
 }
@@ -32,9 +24,18 @@ json::Value toJson(const Group& g) {
     o.set("id", json::Value::str(g.id));
     o.set("name", json::Value::str(g.name));
     o.set("prefix", json::Value::str(g.prefix));
-    json::Value apis = json::Value::array();
-    for (std::size_t i = 0; i < g.apis.size(); ++i) apis.push(toJson(g.apis[i]));
-    o.set("apis", apis);
+    json::Value ups = json::Value::array();
+    for (std::size_t i = 0; i < g.upstreamIds.size(); ++i) ups.push(json::Value::str(g.upstreamIds[i]));
+    o.set("upstreamIds", ups);
+    json::Value ms = json::Value::array();
+    for (std::size_t i = 0; i < g.models.size(); ++i) {
+        json::Value m = json::Value::object();
+        m.set("upstreamId", json::Value::str(g.models[i].upstreamId));
+        m.set("model", json::Value::str(g.models[i].model));
+        m.set("name", json::Value::str(g.models[i].name));
+        ms.push(m);
+    }
+    o.set("models", ms);
     return o;
 }
 
@@ -55,24 +56,14 @@ json::Value toJson(const User& u) {
     return o;
 }
 
-ApiEndpoint apiFromJson(const json::Value& o) {
-    ApiEndpoint a;
+Upstream upstreamFromJson(const json::Value& o) {
+    Upstream a;
     a.id = o.get("id").asString();
     a.name = o.get("name").asString();
     a.baseUrl = o.get("baseUrl").asString();
     a.apiKey = o.get("apiKey").asString();
-    const json::Value& ms = o.get("models");
-    for (std::size_t i = 0; i < ms.size(); ++i) a.models.push_back(ms.at(i).asString());
     const json::Value& av = o.get("available");
     for (std::size_t i = 0; i < av.size(); ++i) a.available.push_back(av.at(i).asString());
-    const json::Value& al = o.get("alias");
-    if (al.isObject()) {
-        const std::vector<std::pair<std::string, json::Value>>& items = al.items();
-        for (std::size_t i = 0; i < items.size(); ++i) {
-            std::string v = items[i].second.asString();
-            if (!v.empty()) a.alias[items[i].first] = v;
-        }
-    }
     a.dailyLimitM = o.get("dailyLimitM").asNumber(0.0);
     if (a.dailyLimitM < 0) a.dailyLimitM = 0;
     return a;
@@ -83,8 +74,18 @@ Group groupFromJson(const json::Value& o) {
     g.id = o.get("id").asString();
     g.name = o.get("name").asString();
     g.prefix = o.get("prefix").asString();
-    const json::Value& apis = o.get("apis");
-    for (std::size_t i = 0; i < apis.size(); ++i) g.apis.push_back(apiFromJson(apis.at(i)));
+    const json::Value& ups = o.get("upstreamIds");
+    for (std::size_t i = 0; i < ups.size(); ++i) g.upstreamIds.push_back(ups.at(i).asString());
+    const json::Value& ms = o.get("models");
+    for (std::size_t i = 0; i < ms.size(); ++i) {
+        const json::Value& m = ms.at(i);
+        if (!m.isObject()) continue;
+        GroupModel gm;
+        gm.upstreamId = m.get("upstreamId").asString();
+        gm.model = m.get("model").asString();
+        gm.name = m.get("name").asString();
+        if (!gm.upstreamId.empty() && !gm.model.empty()) g.models.push_back(gm);
+    }
     return g;
 }
 
@@ -117,7 +118,7 @@ bool hasAnyData(const std::string& text) {
     json::Value v;
     std::string err;
     if (!json::Value::parse(text, v, &err) || !v.isObject()) return false;
-    return v.get("groups").size() > 0 || v.get("users").size() > 0;
+    return v.get("upstreams").size() > 0 || v.get("groups").size() > 0 || v.get("users").size() > 0;
 }
 
 std::string fileNameOf(const std::string& path) {
@@ -181,12 +182,96 @@ bool Store::parseLocked(const std::string& text) {
         needRehash = true;
     }
     if (needRehash) bumpLocked();
+    cfg_.upstreams.clear();
+    const json::Value& ups = root.get("upstreams");
+    for (std::size_t i = 0; i < ups.size(); ++i) {
+        const json::Value& uo = ups.at(i);
+        if (!uo.isObject()) continue;
+        Upstream u = upstreamFromJson(uo);
+        if (u.id.empty()) u.id = makeId("u");
+        bool dup = false;
+        for (std::size_t j = 0; j < cfg_.upstreams.size(); ++j) {
+            if (cfg_.upstreams[j].id == u.id) { dup = true; break; }
+        }
+        if (!dup) cfg_.upstreams.push_back(u);
+    }
     const json::Value& groups = root.get("groups");
     cfg_.groups.clear();
-    for (std::size_t i = 0; i < groups.size(); ++i) cfg_.groups.push_back(groupFromJson(groups.at(i)));
+    bool migrated = false;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const json::Value& go = groups.at(i);
+        if (!go.isObject()) continue;
+        Group g = groupFromJson(go);
+        // 旧格式 groups[].apis 自动迁移：每个 api 变成顶层上游，模型与对外名称进分组
+        if (!go.get("upstreamIds").isArray() && go.get("apis").isArray()) {
+            migrated = true;
+            const json::Value& apis = go.get("apis");
+            for (std::size_t k = 0; k < apis.size(); ++k) {
+                const json::Value& ao = apis.at(k);
+                if (!ao.isObject()) continue;
+                Upstream u = upstreamFromJson(ao);
+                if (u.id.empty()) u.id = makeId("u");
+                bool known = false;
+                for (std::size_t j = 0; j < cfg_.upstreams.size(); ++j) {
+                    if (cfg_.upstreams[j].id == u.id) { known = true; break; }
+                }
+                const json::Value& ms = ao.get("models");
+                if (!known) {
+                    for (std::size_t j = 0; j < ms.size(); ++j) {
+                        std::string mv = ms.at(j).asString();
+                        if (mv.empty()) continue;
+                        bool has = false;
+                        for (std::size_t x = 0; x < u.available.size(); ++x) {
+                            if (u.available[x] == mv) { has = true; break; }
+                        }
+                        if (!has) u.available.push_back(mv);
+                    }
+                    cfg_.upstreams.push_back(u);
+                }
+                bool listed = false;
+                for (std::size_t j = 0; j < g.upstreamIds.size(); ++j) {
+                    if (g.upstreamIds[j] == u.id) { listed = true; break; }
+                }
+                if (!listed) g.upstreamIds.push_back(u.id);
+                const json::Value& al = ao.get("alias");
+                for (std::size_t j = 0; j < ms.size(); ++j) {
+                    std::string mv = ms.at(j).asString();
+                    if (mv.empty()) continue;
+                    bool dupm = false;
+                    for (std::size_t x = 0; x < g.models.size(); ++x) {
+                        if (g.models[x].upstreamId == u.id && g.models[x].model == mv) { dupm = true; break; }
+                    }
+                    if (dupm) continue;
+                    GroupModel gm;
+                    gm.upstreamId = u.id;
+                    gm.model = mv;
+                    if (al.isObject()) {
+                        std::string nv = al.get(mv).asString();
+                        if (!nv.empty() && nv != mv) gm.name = nv;
+                    }
+                    g.models.push_back(gm);
+                }
+            }
+        }
+        cfg_.groups.push_back(g);
+    }
+    if (migrated) bumpLocked();  // 旧格式已迁移，尽快落盘成新格式
     const json::Value& users = root.get("users");
     cfg_.users.clear();
     for (std::size_t i = 0; i < users.size(); ++i) cfg_.users.push_back(userFromJson(users.at(i)));
+    cfg_.promptRules.clear();
+    const json::Value& pr = root.get("promptRules");
+    for (std::size_t i = 0; i < pr.size(); ++i) {
+        const json::Value& r = pr.at(i);
+        if (!r.isObject()) continue;
+        PromptRule rule;
+        rule.model = util::trim(r.get("model").asString());
+        rule.find = r.get("find").asString();
+        rule.replace = r.get("replace").asString();
+        if (rule.model.empty()) continue;
+        if (rule.find.empty() && rule.replace.empty()) continue;
+        cfg_.promptRules.push_back(rule);
+    }
     const json::Value& usage = root.get("usage");
     usage_.clear();
     for (std::size_t i = 0; i < usage.size(); ++i) {
@@ -430,12 +515,25 @@ bool Store::save() {
     st.set("failLimit", json::Value::integer(cfg.settings.failLimit));
     st.set("resetOffsetMinutes", json::Value::integer(cfg.settings.resetOffsetMinutes));
     root.set("settings", st);
+    json::Value ups = json::Value::array();
+    for (std::size_t i = 0; i < cfg.upstreams.size(); ++i) ups.push(toJson(cfg.upstreams[i]));
+    root.set("upstreams", ups);
     json::Value groups = json::Value::array();
     for (std::size_t i = 0; i < cfg.groups.size(); ++i) groups.push(toJson(cfg.groups[i]));
     root.set("groups", groups);
     json::Value users = json::Value::array();
     for (std::size_t i = 0; i < cfg.users.size(); ++i) users.push(toJson(cfg.users[i]));
     root.set("users", users);
+    json::Value prj = json::Value::array();
+    for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
+        const PromptRule& rule = cfg.promptRules[i];
+        json::Value r = json::Value::object();
+        r.set("model", json::Value::str(rule.model));
+        r.set("find", json::Value::str(rule.find));
+        r.set("replace", json::Value::str(rule.replace));
+        prj.push(r);
+    }
+    root.set("promptRules", prj);
     json::Value ua = json::Value::array();
     for (std::map<std::string, UsageBucket>::const_iterator it = usage.begin(); it != usage.end(); ++it) {
         json::Value b = json::Value::object();
@@ -685,5 +783,3 @@ void Store::resetApiFails(const std::string& apiId) {
     }
     bumpLocked();
 }
-
-

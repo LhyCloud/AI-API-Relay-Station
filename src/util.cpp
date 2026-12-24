@@ -172,9 +172,16 @@ bool writeFileDurable(const std::string& path, const std::string& data, std::str
         if (err) *err = "写入临时文件失败（错误码 " + std::to_string((long long)GetLastError()) + "）";
         return false;
     }
-    // 备份现有文件；失败不算致命（首次运行没有旧文件也是正常）
+    // 备份现有文件；失败不算致命（首次运行没有旧文件也是正常）。
+    // 备份只用于"主文件读不出来"时救急，不必每次都刷：默认 60 秒内只保留一份，
+    // 这样持续有流量时也不会因为每 5 秒一次保存而把写盘量翻倍。
     if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        CopyFileA(path.c_str(), bak.c_str(), FALSE);
+        static ULONGLONG lastBakTick = 0;
+        const ULONGLONG now = GetTickCount64();
+        const bool bakMissing = (GetFileAttributesA(bak.c_str()) == INVALID_FILE_ATTRIBUTES);
+        if (bakMissing || now - lastBakTick >= 60000) {
+            if (CopyFileA(path.c_str(), bak.c_str(), FALSE)) lastBakTick = now;
+        }
     }
     for (int i = 0; i < 25; ++i) {
         if (MoveFileExA(tmp.c_str(), path.c_str(),

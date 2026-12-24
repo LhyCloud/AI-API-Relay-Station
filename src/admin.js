@@ -175,7 +175,7 @@ function loadAll(){
 
 /* ---------------- shell ---------------- */
 
-var TABS=[['overview','概览'],['groups','API 分组'],['users','用户'],['stats','统计'],['security','安全'],['settings','设置']];
+var TABS=[['overview','概览'],['groups','模型分组'],['upstreams','模型上游'],['users','用户'],['stats','统计'],['security','安全'],['settings','设置']];
 var SEC=null, SEC_LOADING=false;
 
 function ensureSecurity(){
@@ -243,6 +243,7 @@ function render(){
   var body='';
   if(TAB==='overview') body=viewOverview();
   else if(TAB==='groups') body=viewGroups();
+  else if(TAB==='upstreams') body=viewUpstreams();
   else if(TAB==='users') body=viewUsers();
   else if(TAB==='stats') body=viewStats();
   else if(TAB==='security'){ ensureSecurity(); body=SEC?viewSecurity():'<div class="card"><div class="empty">载入中…</div></div>'; }
@@ -315,7 +316,7 @@ function viewOverview(){
     '<button class="btn" onclick="refreshAll(this)">刷新</button></div>'+
    '<div class="grid">'+
      metric('用户数',fmt(users),(CFG.users||[]).filter(function(x){return x.enabled;}).length+' 个启用')+
-     metric('AI 分组',fmt(groups),countApis()+' 个上游接口')+
+     metric('模型分组',fmt(groups),countApis()+' 个上游')+
      metric('今日用量',fmtBig(day.tokens),'tokens',day.tokens)+
      metric('累计用量',fmtBig(all.tokens),fmt(all.requests)+' 次请求',all.tokens)+
    '</div>'+
@@ -342,71 +343,110 @@ function metric(k,v,d,raw){
     '<div class="d">'+esc(d)+'</div></div>';
 }
 function countApis(){
-  var n=0; (CFG.groups||[]).forEach(function(g){n+=(g.apis||[]).length;}); return n;
+  return (CFG.upstreams||[]).length;
 }
 
-/* ---------------- groups ---------------- */
+/* ---------------- groups / upstreams ---------------- */
+
+function upById(id){
+  var us=CFG.upstreams||[];
+  for(var i=0;i<us.length;i++) if(us[i].id===id) return us[i];
+  return null;
+}
+function exposedOf(gm){ return (gm&&(gm.name||gm.model))||''; }
+function upStatus(u){
+  var lim=CFG.failLimit||3;
+  if(u.tripped) return '<span class="label red">已熔断 '+(u.fails||0)+'/'+lim+'</span>';
+  if(u.fails>0) return '<span class="label gray">异常 '+(u.fails||0)+'/'+lim+'</span>';
+  return '<span class="label green">正常</span>';
+}
 
 function viewGroups(){
   var gs=CFG.groups||[];
   var lim=CFG.failLimit||3;
-  var html='<div class="pagehead"><div><h2>API 分组</h2>'+
-    '<div class="sub">每组可配置多个上游 API，模型名对外加分组前缀；上游连续异常 '+lim+
-    ' 次后自动切到组内下一个提供同名（设置名）模型的上游，次日 0 点（北京时间）重置</div></div>'+
+  var html='<div class="pagehead"><div><h2>模型分组</h2>'+
+    '<div class="sub">分组引用「模型上游」，勾选上游模型并设置对外名称与提示词替换；对外模型名 = 前缀 + 对外名称。'+
+    '上游连续异常 '+lim+' 次后自动切到组内下一个提供该对外名称的上游，次日 0 点（北京时间）重置</div></div>'+
     '<div class="sp"></div>'+
     '<button class="btn" onclick="resetApiFails(this)">重置异常计数</button>'+
     '<button class="btn primary" onclick="editGroup(null)">新建分组</button></div>';
   if(!gs.length){
-    html+='<div class="card"><div class="empty">还没有分组。新建一个分组，填入上游 OpenAI 兼容地址与密钥。</div></div>';
+    html+='<div class="card"><div class="empty">还没有分组。新建分组，添加上游并勾选要对外提供的模型。</div></div>';
     return html;
   }
   for(var i=0;i<gs.length;i++){
     var g=gs[i];
-    var active=null, allTripped=(g.apis||[]).length>0;
-    for(var q=0;q<(g.apis||[]).length;q++){
-      if(g.apis[q].id===g.activeApi){ active=g.apis[q]; }
-      if(!g.apis[q].tripped) allTripped=false;
-    }
+    var uids=g.upstreamIds||[], ms=g.models||[];
+    var active=upById(g.activeUpstream);
     var activeLabel = active
-      ? '<span class="label '+(allTripped?'red':'green')+'" title="组内第一个未熔断的上游">当前上游 '+
-        esc(active.name||active.baseUrl)+'</span>'
+      ? '<span class="label green" title="组内第一个未熔断的上游">当前上游 '+esc(active.name||active.baseUrl)+'</span>'
       : '<span class="label gray">未配置上游</span>';
-    var apis='';
-    if(!g.apis||!g.apis.length){
-      apis='<div class="empty" style="padding:16px">该分组暂无上游 API</div>';
+    var body='';
+    if(!uids.length){
+      body='<div class="empty" style="padding:16px">该分组未引用上游，点击「编辑」添加上游并选择模型</div>';
     }else{
-      apis+='<table><thead><tr><th>名称</th><th>地址</th><th>密钥</th><th class="num">模型</th>'+
-            '<th>状态</th><th style="width:160px"></th></tr></thead><tbody>';
-      for(var k=0;k<g.apis.length;k++){
-        var a=g.apis[k];
-        var st;
-        if(a.tripped) st='<span class="label red">已熔断 '+(a.fails||0)+'/'+lim+'</span>';
-        else if(a.fails>0) st='<span class="label gray">异常 '+(a.fails||0)+'/'+lim+'</span>';
-        else st='<span class="label green">正常</span>';
-        if(a.id===g.activeApi) st+=' <span class="label blue">在用</span>';
-        var resetBtn = a.fails>0
-          ? '<button class="btn sm" onclick="resetApiFails(this,\''+esc(a.id)+'\')">重置</button>'
-          : '';
-        apis+='<tr><td>'+esc(a.name||'-')+'</td>'+
-          '<td><code>'+esc(a.baseUrl)+'</code></td>'+
-          '<td><code>'+esc(mask(a.apiKey))+'</code></td>'+
-          '<td class="num" title="'+esc((a.models||[]).join(', '))+'">'+(a.models||[]).length+'</td>'+
-          '<td>'+st+'</td>'+
-          '<td class="num"><button class="btn sm" onclick="testApi('+i+','+k+',this)">测试</button> '+
-          resetBtn+'</td></tr>';
+      body+='<table><thead><tr><th>对外模型名</th><th>上游</th><th>上游模型</th><th>提示词</th></tr></thead><tbody>';
+      for(var k=0;k<ms.length;k++){
+        var gm=ms[k], u=upById(gm.upstreamId);
+        if(!u) continue;
+        var ex=normPrefix(g)+exposedOf(gm);
+        var rules=0, all=CFG.promptRules||[];
+        for(var q=0;q<all.length;q++) if(all[q]&&all[q].model===ex) rules++;
+        body+='<tr><td><code>'+esc(ex)+'</code></td><td>'+esc(u.name||'-')+'</td>'+
+          '<td><code>'+esc(gm.model)+'</code></td>'+
+          '<td>'+(rules?'<span class="label gray">'+rules+' 条规则</span>':'<span class="hint">—</span>')+'</td></tr>';
       }
-      apis+='</tbody></table>';
+      if(!ms.length) body+='<tr><td colspan="4"><div class="empty" style="padding:12px">尚未勾选模型</div></td></tr>';
+      body+='</tbody></table>';
+      var order=[];
+      for(var z=0;z<uids.length;z++){ var uo=upById(uids[z]); order.push(uo?esc(uo.name||uo.baseUrl):'（已删除）'); }
+      body+='<div class="hint" style="padding:8px 14px">上游顺序：'+order.join(' → ')+'</div>';
     }
     html+='<div class="card"><div class="card-h">'+
       '<span>'+esc(g.name)+'</span>'+
-      '<span class="label blue">前缀 '+esc(g.prefix)+'</span>'+
-      '<span class="label gray">'+g.apis.length+' 个 API</span>'+
+      '<span class="label blue">前缀 '+esc(normPrefix(g))+'</span>'+
+      '<span class="label gray">'+uids.length+' 个上游 · '+ms.length+' 个模型</span>'+
       activeLabel+
       '<div class="sp"></div>'+
       '<button class="btn sm" onclick="editGroup('+i+')">编辑</button>'+
       '<button class="btn sm danger" onclick="delGroup('+i+')">删除</button>'+
-      '</div><div class="card-b tight">'+apis+'</div></div>';
+      '</div><div class="card-b tight">'+body+'</div></div>';
   }
+  return html;
+}
+
+function viewUpstreams(){
+  var us=CFG.upstreams||[];
+  var html='<div class="pagehead"><div><h2>模型上游</h2>'+
+    '<div class="sub">维护上游 OpenAI 兼容接口与模型池（基础地址、APIKey、每日限额、可选模型）。'+
+    '对外模型的勾选、对外名称与提示词替换在「模型分组」中设置。</div></div>'+
+    '<div class="sp"></div>'+
+    '<button class="btn" onclick="resetApiFails(this)">重置异常计数</button>'+
+    '<button class="btn primary" onclick="editUpstream(null)">新建上游</button></div>';
+  if(!us.length){
+    html+='<div class="card"><div class="empty">还没有上游。新建上游，填入地址与密钥并获取模型列表。</div></div>';
+    return html;
+  }
+  html+='<div class="card"><div class="card-b tight">'+
+    '<table><thead><tr><th>名称</th><th>地址</th><th>密钥</th><th class="num">模型池</th>'+
+    '<th class="num">每日限额</th><th>状态</th><th style="width:210px"></th></tr></thead><tbody>';
+  for(var i=0;i<us.length;i++){
+    var u=us[i];
+    var resetBtn=u.fails>0
+      ? '<button class="btn sm" onclick="resetApiFails(this,\''+esc(u.id)+'\')">重置</button>'
+      : '';
+    html+='<tr><td>'+esc(u.name||'-')+'</td>'+
+      '<td><code>'+esc(u.baseUrl)+'</code></td>'+
+      '<td><code>'+esc(mask(u.apiKey))+'</code></td>'+
+      '<td class="num" title="'+esc((u.available||[]).join(', '))+'">'+(u.available||[]).length+'</td>'+
+      '<td class="num">'+(u.dailyLimitM>0?esc(String(u.dailyLimitM))+'M':'不限')+'</td>'+
+      '<td>'+upStatus(u)+'</td>'+
+      '<td class="num"><button class="btn sm" onclick="testUpstream('+i+',this)">测试</button> '+
+      resetBtn+
+      '<button class="btn sm" onclick="editUpstream('+i+')">编辑</button> '+
+      '<button class="btn sm danger" onclick="delUpstream('+i+')">删除</button></td></tr>';
+  }
+  html+='</tbody></table></div></div>';
   return html;
 }
 
@@ -427,8 +467,9 @@ function mask(k){
   return k.substring(0,6)+'...'+k.substring(k.length-4);
 }
 
-function testApi(gi,ai,btn){
-  var g=CFG.groups[gi], a=g.apis[ai];
+function testUpstream(i,btn){
+  var a=(CFG.upstreams||[])[i];
+  if(!a) return;
   btn.disabled=true; btn.textContent='测试中';
   api('/api/test','POST',{baseUrl:a.baseUrl,apiKey:a.apiKey}).then(function(r){
     btn.disabled=false; btn.textContent='测试';
@@ -912,20 +953,47 @@ function viewSettings(){
 
 function renderModal(){
   var m=MODAL;
-  var prevScroll=0;
+  /* 重绘弹框时保留外层遮罩与内容区各自的滚动位置，避免点勾选 / 提示词后跳回顶部 */
+  var prevWrap=document.getElementById('overlay');
+  var prevWrapScroll=prevWrap?prevWrap.scrollTop:0;
   var prevBody=document.querySelector('#overlay .mb');
-  if(prevBody) prevScroll=prevBody.scrollTop;
+  var prevScroll=prevBody?prevBody.scrollTop:0;
+  /* 分组弹框里每个上游的模型池 .modelbox 也是独立滚动区（max-height:320px），
+     勾选模型 / 点提示词会重绘整个弹框，必须逐个按 id 记下并恢复滚动位置，
+     同时保留筛选框里已输入的关键字与筛选后的隐藏行 */
+  var savedBoxes=[], savedFilters=[];
+  if(prevWrap){
+    var pboxes=prevWrap.querySelectorAll('.modelbox');
+    for(var pb=0;pb<pboxes.length;pb++){
+      if(pboxes[pb].id) savedBoxes.push({id:pboxes[pb].id, top:pboxes[pb].scrollTop});
+    }
+    var pfil=prevWrap.querySelectorAll('.mfilter');
+    for(var pf=0;pf<pfil.length;pf++){
+      if(pfil[pf].value) savedFilters.push({gk:pfil[pf].getAttribute('data-gk'), v:pfil[pf].value});
+    }
+  }
   var old=document.getElementById('overlay');
   if(old) old.parentNode.removeChild(old);
   var box=document.createElement('div');
   box.className='overlay'; box.id='overlay';
   var html='';
   if(m.type==='group') html=groupForm(m.data);
+  else if(m.type==='upstream') html=upstreamForm(m.data);
   else if(m.type==='user') html=userForm(m.data);
   box.innerHTML='<div class="modal">'+html+'</div>';
+  document.body.appendChild(box);
+  /* scrollTop 只在元素已挂到文档后才生效，必须在 appendChild 之后恢复 */
+  box.scrollTop=prevWrapScroll;
   var newBody=box.querySelector('.mb');
   if(newBody) newBody.scrollTop=prevScroll;
-  document.body.appendChild(box);
+  for(var sb=0;sb<savedBoxes.length;sb++){
+    var nb=document.getElementById(savedBoxes[sb].id);
+    if(nb) nb.scrollTop=savedBoxes[sb].top;
+  }
+  for(var sf=0;sf<savedFilters.length;sf++){
+    var inp=box.querySelector('.mfilter[data-gk="'+savedFilters[sf].gk+'"]');
+    if(inp){ inp.value=savedFilters[sf].v; filterGroupModels(savedFilters[sf].gk, savedFilters[sf].v); }
+  }
   bindModal();
 }
 
@@ -935,34 +1003,48 @@ function closeModal(){
   if(old) old.parentNode.removeChild(old);
 }
 
+function upOptions(selected){
+  var us=CFG.upstreams||[], out='';
+  for(var i=0;i<us.length;i++){
+    if(selected.indexOf(us[i].id)>=0) continue;
+    out+='<option value="'+esc(us[i].id)+'">'+esc(us[i].name||us[i].baseUrl)+'</option>';
+  }
+  return out;
+}
+
 function groupForm(g){
-  var apis='';
-  for(var i=0;i<g.apis.length;i++){
-    var a=g.apis[i];
-    apis+='<div class="apibox">'+
-      '<div class="h"><span class="t">上游 API #'+(i+1)+'</span><div class="sp"></div>'+
-      '<button class="btn sm" title="上移（优先级更高）" onclick="moveApi('+i+',-1)"'+
-        (i===0?' disabled':'')+'>↑ 上移</button>'+
-      '<button class="btn sm" title="下移" onclick="moveApi('+i+',1)"'+
-        (i===g.apis.length-1?' disabled':'')+'>↓ 下移</button>'+
-      '<button class="btn sm danger" onclick="removeApi('+i+')">移除</button></div>'+
-      '<div class="row2">'+
-        '<div class="form-row"><label>名称</label><input type="text" data-f="name" data-i="'+i+
-          '" value="'+esc(a.name)+'" placeholder="例如 官方 / 备用"></div>'+
-        '<div class="form-row"><label>APIKey</label><input type="text" data-f="apiKey" data-i="'+i+
-          '" value="'+esc(a.apiKey)+'" placeholder="sk-..."></div>'+
-      '</div>'+
-      '<div class="row2">'+
-        '<div class="form-row"><label>基础地址</label><input type="text" data-f="baseUrl" data-i="'+i+
-          '" value="'+esc(a.baseUrl)+'" placeholder="https://api.openai.com/v1"></div>'+
-        '<div class="form-row"><label>每日限额（M tokens，0=不限）</label>'+
-          '<input type="number" min="0" step="0.001" data-f="dailyLimitM" data-i="'+i+
-          '" value="'+(a.dailyLimitM||0)+'"><div class="hint">北京时间 0 点重置，超限自动切换组内下一个 API</div></div>'+
-      '</div>'+
-      modelBoxHtml(i,a)+
+  prInitGroup(g);
+  if(!g.upstreamIds) g.upstreamIds=[];
+  if(!g.models) g.models=[];
+  var ups='';
+  var uids=g.upstreamIds;
+  for(var i=0;i<uids.length;i++){
+    var u=upById(uids[i]);
+    if(!u) continue;
+    ups+='<div class="mrow">'+
+      '<label class="check" style="flex:0 0 52%"><span class="mono">'+esc(u.name||u.baseUrl)+'</span></label>'+
+      '<span class="hint" style="flex:1;margin:0">'+esc(u.baseUrl)+' · '+(u.available||[]).length+' 个模型</span>'+
+      '<button class="btn sm" title="上移（优先级更高）" onclick="moveGroupUp('+i+',-1)"'+(i===0?' disabled':'')+'>↑</button>'+
+      '<button class="btn sm" title="下移" onclick="moveGroupUp('+i+',1)"'+(i===uids.length-1?' disabled':'')+'>↓</button>'+
+      '<button class="btn sm danger" onclick="removeGroupUp('+i+')">移除</button>'+
     '</div>';
   }
-  if(!g.apis.length) apis='<div class="empty" style="padding:8px 0 16px">暂无上游 API，点击下方按钮添加。</div>';
+  if(!ups) ups='<div class="empty" style="padding:8px 0">尚未添加上游，请从下方选择添加（可先到「模型上游」页新建并获取模型）。</div>';
+  var opts=upOptions(uids);
+  var addRow='<div class="keyline" style="margin-top:8px">'+
+    '<select id="g_up_add"'+(opts?'':' disabled')+'>'+(opts||'<option value="">没有更多上游</option>')+'</select>'+
+    '<button class="btn sm" onclick="addGroupUp()"'+(opts?'':' disabled')+'>添加上游</button></div>';
+
+  var boxes='';
+  var anyModels=false;
+  for(var k=0;k<uids.length;k++){
+    var u2=upById(uids[k]);
+    if(!u2) continue;
+    boxes+=groupUpBox(g,u2,k);
+    anyModels=true;
+  }
+  if(!anyModels) boxes='<div class="empty" style="padding:8px">请先添加上游。</div>';
+
   return '<div class="mh"><span>'+(g.id?'编辑分组':'新建分组')+'</span><div class="sp"></div>'+
     '<button class="x" onclick="closeModal()">×</button></div>'+
     '<div class="mb">'+
@@ -972,103 +1054,373 @@ function groupForm(g){
         '<div class="form-row"><label>模型前缀</label><input type="text" id="g_prefix" value="'+esc(g.prefix)+
           '" placeholder="例如 ds/"></div>'+
       '</div>'+
-      '<div class="hint" style="margin:-6px 0 14px">对外模型名 = 前缀 + 模型名，例如 <code>ds/deepseek-chat</code>。前缀留空则用分组名。<br>'+
+      '<div class="hint" style="margin:-6px 0 14px">对外模型名 = 前缀 + 对外名称，例如 <code>ds/deepseek-chat</code>。前缀留空则用「分组名/」。<br>'+
         '上游按从上到下的顺序取用：越靠前越优先，额度用尽或连续异常时才用后面的。</div>'+
-      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">'+
-        '<div style="font-weight:600;font-size:12px">上游 API</div><div style="flex:1"></div>'+
-        '<button class="btn sm" onclick="addApi()">添加 API</button></div>'+
-      apis+
+      '<div style="font-weight:600;font-size:12px;margin-bottom:8px">上游（按优先级排序）</div>'+
+      ups+addRow+
+      '<div style="display:flex;align-items:center;gap:8px;margin:16px 0 8px">'+
+        '<div style="font-weight:600;font-size:12px">对外模型</div>'+
+        '<span class="hint" style="margin:0">勾选上游模型后可设置对外名称与提示词替换（只改 system，不动 tools 工具定义）</span></div>'+
+      boxes+
     '</div>'+
     '<div class="mf"><button class="btn" onclick="closeModal()">取消</button>'+
       '<button class="btn primary" onclick="saveGroup()">保存分组</button></div>';
 }
 
-function apiModelNames(a){
-  var out=(a.available||[]).slice();
-  (a.models||[]).forEach(function(m){ if(out.indexOf(m)<0) out.push(m); });
+function groupPool(u, g){
+  var out=(u.available||[]).slice();
+  var ms=(g&&g.models)||[];
+  for(var i=0;i<ms.length;i++){
+    if(ms[i].upstreamId===u.id && out.indexOf(ms[i].model)<0) out.push(ms[i].model);
+  }
   return out;
 }
-
-function modelBoxHtml(i,a){
-  var names=apiModelNames(a);
-  var sel=a.models||[];
-  var rows='';
-  for(var k=0;k<names.length;k++){
-    var n=names[k];
-    var as=(a.alias&&a.alias[n])||'';
-    rows+='<div class="mrow" data-row="'+esc(n)+'">'+
-      '<label class="check"><input type="checkbox" data-m="'+i+'" data-name="'+esc(n)+'"'+
-      (sel.indexOf(n)>=0?' checked':'')+'> <span class="mono" title="'+esc(n)+'">'+esc(n)+'</span></label>'+
-      '<input type="text" class="alias" data-i="'+i+'" data-name="'+esc(n)+'" value="'+esc(as)+
-      '" placeholder="对外名称（可选）"></div>';
+function groupModel(g, upId, name){
+  var ms=(g&&g.models)||[];
+  for(var i=0;i<ms.length;i++){
+    if(ms[i].upstreamId===upId && ms[i].model===name) return ms[i];
   }
-  if(!rows) rows='<div class="empty" style="padding:8px">尚未获取模型，点击右上角「获取模型列表」</div>';
-  return '<div class="form-row">'+
-    '<div style="display:flex;align-items:center;gap:8px">'+
-      '<label style="margin:0">模型</label>'+
-      '<span class="hint" id="mc_'+i+'" style="margin:0">已选 '+sel.length+' / 可选 '+names.length+'</span>'+
-      '<div style="flex:1"></div>'+
-      '<button class="btn sm" onclick="fetchApiModels('+i+')">获取模型列表</button>'+
+  return null;
+}
+function groupUpBox(g, u, k){
+  var names=groupPool(u, g);
+  var sel=0, ms=g.models||[];
+  for(var z=0;z<ms.length;z++) if(ms[z].upstreamId===u.id) sel++;
+  var rows='';
+  for(var m=0;m<names.length;m++){
+    var n=names[m], gm=groupModel(g,u.id,n), checked=!!gm;
+    var bkey=u.id+'|'+n;
+    var cnt=checked?prRuleCount(prDraftFor(g,u.id,n)):0;
+    var open=prOpenRef(g,bkey)>=0;
+    rows+='<div class="mrow-wrap" data-row="'+esc(n)+'"><div class="mrow">'+
+      '<label class="check"><input type="checkbox" data-gm="1" data-gk="'+k+'" data-name="'+esc(n)+'"'+
+      (checked?' checked':'')+'> <span class="mono" title="'+esc(n)+'">'+esc(n)+'</span></label>';
+    if(checked){
+      rows+='<input type="text" class="alias" data-gk="'+k+'" data-name="'+esc(n)+'" value="'+esc(gm.name||'')+
+        '" placeholder="对外名称（可选）">'+
+        '<button class="btn sm pr-toggle'+(cnt?' on':'')+'" data-bkey="'+esc(bkey)+'" title="给该模型设置提示词替换">'+
+        '提示词'+(cnt?' ('+cnt+')':'')+'</button>';
+    }else{
+      rows+='<span class="hint" style="margin:0;flex:1">未选中</span>';
+    }
+    rows+='</div>'+(open?prEditorHtml(g,bkey):'')+'</div>';
+  }
+  if(!rows) rows='<div class="empty" style="padding:8px">该上游模型池为空：请到「模型上游」页点击「获取模型列表」或手动添加模型</div>';
+  return '<div class="apibox">'+
+    '<div class="h">'+
+      '<span class="t">'+esc(u.name||u.baseUrl)+'</span>'+
+      '<span class="hint" style="margin:0">'+esc(u.baseUrl)+'</span>'+
+      '<div class="sp"></div>'+
+      '<span class="hint" id="gmc_'+k+'" style="margin:0">已选 '+sel+' / 可选 '+names.length+'</span>'+
     '</div>'+
-    '<div class="modelbox" id="mb_'+i+'">'+
-      (names.length?'<input type="text" class="mfilter" data-i="'+i+'" placeholder="筛选模型">':'')+
+    '<div class="modelbox" id="gb_'+k+'">'+
+      (names.length?'<input type="text" class="mfilter" data-gk="'+k+'" placeholder="筛选模型">':'')+
       rows+
     '</div>'+
-    '<div class="keyline" style="margin-top:6px">'+
-      '<input type="text" id="ma_'+i+'" placeholder="手动添加模型名，回车确认">'+
-      '<button class="btn sm" onclick="addApiModel('+i+')">添加</button>'+
-    '</div>'+
-    '<div class="hint">只勾选的模型会出现在 /v1/models；右侧可给该模型起对外名称（同名模型可分开中转）。</div>'+
   '</div>';
 }
 
-function updateModelCount(i){
-  var a=MODAL&&MODAL.data.apis[i];
-  var el=document.getElementById('mc_'+i);
-  if(!a||!el) return;
-  el.textContent='已选 '+(a.models||[]).length+' / 可选 '+apiModelNames(a).length;
+/* ---- 按模型的提示词替换（规则存于 CFG.promptRules，按对外模型名匹配） ---- */
+function normPrefix(g){
+  var p=String((g&&g.prefix)||'').trim();
+  if(!p) p=String((g&&g.name)||'').trim()+'/';
+  if(p.charAt(p.length-1)!=='/') p+='/';
+  return p;
+}
+function rowKey(g, gm){ return normPrefix(g)+exposedOf(gm); }
+function bkeyOf(upId, model){ return upId+'|'+model; }
+function rulesFor(modelKey){
+  var out=[], cf=CFG.promptRules||[];
+  for(var q=0;q<cf.length;q++) if(cf[q]&&cf[q].model===modelKey) out.push({find:cf[q].find||'',replace:cf[q].replace||''});
+  return out;
+}
+/* 规则草稿挂在分组对象的不可枚举属性上（clone/提交不会序列化）：
+   _prDraft[bkey]=[{find,replace}]  bkey=上游ID|上游模型名
+   _prOld[bkey]=打开弹框时该绑定的对外模型名（保存时据此移除旧规则）
+   _prOpen=[bkey...]  当前展开编辑器的行 */
+function prInitGroup(g){
+  if(!g||typeof g!=='object') return;
+  if(Object.prototype.hasOwnProperty.call(g,'_prDraft')) return;
+  var draft={}, old={}, open=[];
+  var ms=(g.models||[]);
+  for(var i=0;i<ms.length;i++){
+    var gm=ms[i], bk=bkeyOf(gm.upstreamId, gm.model);
+    if(Object.prototype.hasOwnProperty.call(draft,bk)) continue;
+    old[bk]=rowKey(g, gm);
+    draft[bk]=rulesFor(old[bk]);
+  }
+  Object.defineProperty(g,'_prDraft',{value:draft,writable:true,enumerable:false,configurable:true});
+  Object.defineProperty(g,'_prOld',{value:old,writable:true,enumerable:false,configurable:true});
+  Object.defineProperty(g,'_prOpen',{value:open,writable:true,enumerable:false,configurable:true});
+}
+function prDraftFor(g, upId, model){
+  prInitGroup(g);
+  var d=g._prDraft||{}, bk=bkeyOf(upId,model);
+  if(!Object.prototype.hasOwnProperty.call(d,bk)){
+    var gm=groupModel(g,upId,model);
+    var ek=gm?rowKey(g,gm):'';
+    d[bk]=ek?rulesFor(ek):[];
+    if(ek) g._prOld[bk]=ek;
+  }
+  return d[bk];
+}
+function prOpenRef(g,bk){
+  var o=(g&&g._prOpen)||[];
+  for(var i=0;i<o.length;i++) if(o[i]===bk) return i;
+  return -1;
+}
+function prToggle(bk){
+  var g=MODAL&&MODAL.data;
+  if(!g) return;
+  prInitGroup(g);
+  var idx=prOpenRef(g,bk);
+  if(idx>=0) g._prOpen.splice(idx,1);
+  else g._prOpen.push(bk);
+  renderModal();
+  if(prOpenRef(g,bk)>=0){
+    var ed=document.querySelector('#overlay .pr-ed[data-bkey="'+bk.replace(/"/g,'\\"')+'"]');
+    if(ed&&ed.scrollIntoView) ed.scrollIntoView({block:'nearest'});
+  }
+}
+function prAddRule(bk){
+  var g=MODAL&&MODAL.data;
+  if(!g) return;
+  prInitGroup(g);
+  var d=g._prDraft;
+  if(!Object.prototype.hasOwnProperty.call(d,bk)) d[bk]=[];
+  d[bk].push({find:'',replace:''});
+  if(prOpenRef(g,bk)<0) g._prOpen.push(bk);
+  renderModal();
+}
+function prDelRule(bk,ri){
+  var g=MODAL&&MODAL.data;
+  if(!g) return;
+  prInitGroup(g);
+  var rs=g._prDraft[bk]||[];
+  if(ri>=0&&ri<rs.length) rs.splice(ri,1);
+  renderModal();
+}
+function prRuleCount(rs){
+  var n=0;
+  for(var i=0;i<rs.length;i++){ if(rs[i].find||rs[i].replace) n++; }
+  return n;
+}
+function prEditorHtml(g,bkey){
+  var p=bkey.indexOf('|'), upId=bkey.substring(0,p), model=bkey.substring(p+1);
+  var rs=prDraftFor(g,upId,model);
+  var gm=groupModel(g,upId,model);
+  var key=gm?rowKey(g,gm):(normPrefix(g)+model);
+  var rows='';
+  for(var k=0;k<rs.length;k++){
+    rows+='<div class="pr-rule">'+
+      '<div class="pr-col"><label>查找</label>'+
+        '<textarea class="pr-find-ed" data-bkey="'+esc(bkey)+'" data-ri="'+k+
+        '" rows="2" placeholder="要替换掉的文字（留空 = 整段替换 system 消息）">'+esc(rs[k].find)+'</textarea></div>'+
+      '<div class="pr-col"><label>替换为</label>'+
+        '<textarea class="pr-rep-ed" data-bkey="'+esc(bkey)+'" data-ri="'+k+
+        '" rows="2" placeholder="替换后的文字（查找非空时可留空表示删除）">'+esc(rs[k].replace)+'</textarea></div>'+
+      '<button class="btn sm danger pr-del" data-bkey="'+esc(bkey)+'" data-ri="'+k+'">删除</button>'+
+    '</div>';
+  }
+  if(!rs.length) rows='<div class="hint" style="margin:4px 0">该模型还没有提示词替换规则。</div>';
+  return '<div class="pr-ed" data-bkey="'+esc(bkey)+'">'+
+    '<div class="hint">只对发给 <code>'+esc(key)+'</code> 的请求生效：只改写 system 消息文本，'+
+    '「tools」工具定义、tool 消息与其它角色原样转发。查找留空 = 整段替换；'+
+    '同一模型可配多条，按顺序依次生效，保存分组后立即生效。</div>'+
+    rows+
+    '<button class="btn sm pr-add" data-bkey="'+esc(bkey)+'">+ 添加规则</button>'+
+  '</div>';
+}
+/* 保存分组时合并规则：本分组打开时已有绑定的对外名（_prOld）与当前对外名对应旧规则移除，
+   写入草稿规则，其它模型（含 *）的规则原样保留。 */
+function collectGroupPromptRules(g){
+  prInitGroup(g);
+  var d=g._prDraft||{}, old=g._prOld||{}, ms=g.models||[];
+  var oldset={}, curset={};
+  for(var ok in old) if(Object.prototype.hasOwnProperty.call(old,ok)) oldset[old[ok]]=true;
+  for(var i=0;i<ms.length;i++) curset[rowKey(g,ms[i])]=true;
+  var all=CFG.promptRules||[], out=[];
+  for(var a=0;a<all.length;a++){
+    if(!all[a]) continue;
+    if(oldset[all[a].model]||curset[all[a].model]) continue;
+    out.push(clone(all[a]));
+  }
+  var seen={};
+  for(var j=0;j<ms.length;j++){
+    var gm=ms[j], bk=bkeyOf(gm.upstreamId,gm.model);
+    var rs=Object.prototype.hasOwnProperty.call(d,bk)?(d[bk]||[]):[];
+    var ek=rowKey(g,gm);
+    for(var r=0;r<rs.length;r++){
+      if(!rs[r].find&&!rs[r].replace) continue;
+      var sig=ek+'\u0000'+rs[r].find+'\u0000'+rs[r].replace;
+      if(seen[sig]) continue;
+      seen[sig]=true;
+      out.push({model:ek,find:rs[r].find||'',replace:rs[r].replace||''});
+    }
+  }
+  return out;
 }
 
-function fetchApiModels(i){
-  var a=MODAL&&MODAL.data.apis[i];
-  if(!a) return;
-  var url=(a.baseUrl||'').trim();
+function addGroupUp(){
+  var g=MODAL&&MODAL.data;
+  var sel=document.getElementById('g_up_add');
+  if(!g||!sel||!sel.value) return;
+  if((g.upstreamIds||[]).indexOf(sel.value)>=0) return;
+  g.upstreamIds=(g.upstreamIds||[]).concat([sel.value]);
+  renderModal();
+}
+function removeGroupUp(k){
+  var g=MODAL&&MODAL.data;
+  if(!g) return;
+  var id=(g.upstreamIds||[])[k];
+  g.upstreamIds.splice(k,1);
+  g.models=(g.models||[]).filter(function(x){return x.upstreamId!==id;});
+  renderModal();
+}
+function moveGroupUp(k,d){
+  var g=MODAL&&MODAL.data;
+  var list=g&&g.upstreamIds;
+  if(!list) return;
+  var j=k+d;
+  if(j<0||j>=list.length) return;
+  var t=list[k]; list[k]=list[j]; list[j]=t;
+  renderModal();
+}
+function filterGroupModels(k,text){
+  var box=document.getElementById('gb_'+k);
+  if(!box) return;
+  var q=(text||'').toLowerCase();
+  var rows=box.querySelectorAll('.mrow-wrap');
+  for(var i=0;i<rows.length;i++){
+    var n=rows[i].getAttribute('data-row')||'';
+    rows[i].style.display=(!q||n.toLowerCase().indexOf(q)>=0)?'':'none';
+  }
+}
+
+/* ---------------- upstream modal ---------------- */
+
+function upstreamForm(u){
+  var rows='';
+  var av=u.available||[];
+  for(var i=0;i<av.length;i++){
+    rows+='<div class="mrow-wrap"><div class="mrow">'+
+      '<label class="check" style="flex:1"><span class="mono" title="'+esc(av[i])+'">'+esc(av[i])+'</span></label>'+
+      '<button class="btn sm danger" onclick="removeUpModel('+i+')">移除</button>'+
+    '</div></div>';
+  }
+  if(!rows) rows='<div class="empty" style="padding:8px">模型池为空，点击「获取模型列表」或手动添加</div>';
+  return '<div class="mh"><span>'+(u.id?'编辑上游':'新建上游')+'</span><div class="sp"></div>'+
+    '<button class="x" onclick="closeModal()">×</button></div>'+
+    '<div class="mb">'+
+      '<div class="row2">'+
+        '<div class="form-row"><label>名称</label><input type="text" id="up_name" value="'+esc(u.name)+'" placeholder="例如 官方 / 备用"></div>'+
+        '<div class="form-row"><label>每日限额（M tokens，0=不限）</label>'+
+          '<input type="number" id="up_dailyLimitM" min="0" step="0.001" value="'+(u.dailyLimitM||0)+'">'+
+          '<div class="hint">北京时间 0 点重置，超限自动切换组内下一个提供该模型的上游</div></div>'+
+      '</div>'+
+      '<div class="form-row"><label>基础地址</label><input type="text" id="up_baseUrl" value="'+esc(u.baseUrl)+'" placeholder="https://api.openai.com/v1"></div>'+
+      '<div class="form-row"><label>APIKey</label><input type="text" id="up_apiKey" value="'+esc(u.apiKey)+'" placeholder="sk-..."></div>'+
+      '<div class="form-row"><label>模型池</label>'+
+        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'+
+          '<span class="hint" style="margin:0" id="up_mc">'+av.length+' 个模型</span><div style="flex:1"></div>'+
+          '<button class="btn sm" onclick="fetchUpModels(this)">获取模型列表</button>'+
+        '</div>'+
+        '<div class="modelbox" id="up_mb">'+rows+'</div>'+
+        '<div class="keyline" style="margin-top:6px">'+
+          '<input type="text" id="up_ma" placeholder="手动添加模型名，回车确认">'+
+          '<button class="btn sm" onclick="addUpModel()">添加</button>'+
+        '</div>'+
+        '<div class="hint">模型池只在本页维护；到「模型分组」里勾选具体模型并设置对外名称、提示词替换。</div>'+
+      '</div>'+
+    '</div>'+
+    '<div class="mf"><button class="btn" onclick="closeModal()">取消</button>'+
+      '<button class="btn primary" onclick="saveUpstream()">保存上游</button></div>';
+}
+function editUpstream(i){
+  var u;
+  if(i===null||i===undefined){
+    u={id:'',name:'',baseUrl:'',apiKey:'',available:[],dailyLimitM:0};
+  }else{
+    u=clone((CFG.upstreams||[])[i]);
+    if(!u.available) u.available=[];
+  }
+  MODAL={type:'upstream',index:i,data:u};
+  renderModal();
+}
+function addUpModel(){
+  var u=MODAL&&MODAL.data;
+  var box=document.getElementById('up_ma');
+  if(!u||!box) return;
+  var name=(box.value||'').trim();
+  if(!name) return;
+  if(!u.available) u.available=[];
+  if(u.available.indexOf(name)<0) u.available.push(name);
+  renderModal();
+  var again=document.getElementById('up_ma');
+  if(again) again.focus();
+}
+function removeUpModel(k){
+  var u=MODAL&&MODAL.data;
+  if(!u||!u.available) return;
+  u.available.splice(k,1);
+  renderModal();
+}
+function fetchUpModels(btn){
+  var u=MODAL&&MODAL.data;
+  if(!u) return;
+  var url=(u.baseUrl||'').trim();
   if(!url){ toast('请先填写基础地址',true); return; }
+  if(btn){ btn.disabled=true; btn.textContent='获取中…'; }
   toast('正在获取模型列表…');
-  api('/api/models','POST',{baseUrl:url,apiKey:a.apiKey||''}).then(function(r){
+  api('/api/models','POST',{baseUrl:url,apiKey:u.apiKey||''}).then(function(r){
     var d=r.data||{};
     if(r.status!==200||!d.ok){
+      if(btn){ btn.disabled=false; btn.textContent='获取模型列表'; }
       toast('获取失败：'+(d.error||('HTTP '+r.status)),true);
       return;
     }
-    a.available=d.models||[];
+    if(!u.available) u.available=[];
+    var got=d.models||[];
+    for(var i=0;i<got.length;i++) if(u.available.indexOf(got[i])<0) u.available.push(got[i]);
     renderModal();
-    toast('已获取 '+a.available.length+' 个模型');
+    toast('已获取 '+got.length+' 个模型');
   });
 }
-
-function addApiModel(i){
-  var box=document.getElementById('ma_'+i);
-  var a=MODAL&&MODAL.data.apis[i];
-  if(!box||!a) return;
-  var name=(box.value||'').trim();
-  if(!name) return;
-  if((a.available||[]).indexOf(name)<0) a.available=(a.available||[]).concat([name]);
-  if((a.models||[]).indexOf(name)<0) a.models=(a.models||[]).concat([name]);
-  renderModal();
-  var again=document.getElementById('ma_'+i);
-  if(again) again.focus();
-}
-
-function filterModels(i,text){
-  var box=document.getElementById('mb_'+i);
-  if(!box) return;
-  var q=(text||'').toLowerCase();
-  var rows=box.querySelectorAll('.mrow');
-  for(var k=0;k<rows.length;k++){
-    var n=rows[k].getAttribute('data-row')||'';
-    rows[k].style.display=(!q||n.toLowerCase().indexOf(q)>=0)?'':'none';
+function saveUpstream(){
+  var u=MODAL.data;
+  u.name=(u.name||'').trim();
+  if(!u.name){ toast('请填写上游名称',true); return; }
+  u.baseUrl=(u.baseUrl||'').trim();
+  if(!u.baseUrl){ toast('请填写基础地址',true); return; }
+  u.dailyLimitM=Math.max(0,parseFloat(u.dailyLimitM)||0);
+  var av=u.available||[], out=[];
+  for(var i=0;i<av.length;i++){
+    var s=String(av[i]||'').trim();
+    if(s&&out.indexOf(s)<0) out.push(s);
   }
+  u.available=out;
+  var payload=clone(CFG);
+  delete payload.usage;
+  var list=payload.upstreams||[];
+  if(MODAL.index===null||MODAL.index===undefined) list.push(u);
+  else list[MODAL.index]=u;
+  payload.upstreams=list;
+  sendConfig(payload,'上游已保存');
+}
+function delUpstream(i){
+  var u=(CFG.upstreams||[])[i];
+  if(!u) return;
+  var used=[];
+  (CFG.groups||[]).forEach(function(g){
+    if((g.upstreamIds||[]).indexOf(u.id)>=0 || (g.models||[]).some(function(m){return m.upstreamId===u.id;}))
+      used.push(g.name);
+  });
+  if(used.length){ toast('上游「'+(u.name||u.baseUrl)+'」仍被分组「'+used.join('、')+'」引用，请先在模型分组中移除',true); return; }
+  if(!confirm('删除上游「'+(u.name||u.baseUrl)+'」？')) return;
+  var payload=clone(CFG);
+  delete payload.usage;
+  payload.upstreams.splice(i,1);
+  sendConfig(payload,'上游已删除');
 }
 
 function userForm(u){
@@ -1133,93 +1485,87 @@ function bindModal(){
   if(!MODAL) return;
   var m=MODAL;
   if(m.type==='group'){
-    var inputs=document.querySelectorAll('#overlay [data-f]');
-    for(var i=0;i<inputs.length;i++){
-      inputs[i].oninput=function(){
-        var idx=parseInt(this.getAttribute('data-i'),10);
-        var f=this.getAttribute('data-f');
-        var a=m.data.apis[idx];
-        if(!a) return;
-        if(f==='dailyLimitM'){
-          a.dailyLimitM=Math.max(0,parseFloat(this.value)||0);
-        }else{
-          a[f]=this.value;
-        }
-      };
-    }
+    var g=m.data;
     var nm=document.getElementById('g_name');
-    if(nm) nm.oninput=function(){ m.data.name=this.value; };
+    if(nm) nm.oninput=function(){ g.name=this.value; };
     var pf=document.getElementById('g_prefix');
-    if(pf) pf.oninput=function(){ m.data.prefix=this.value; };
-
+    if(pf) pf.oninput=function(){ g.prefix=this.value; };
     var als=document.querySelectorAll('#overlay .alias');
     for(var ai=0;ai<als.length;ai++){
       als[ai].oninput=function(){
-        var idx=parseInt(this.getAttribute('data-i'),10);
+        var k=parseInt(this.getAttribute('data-gk'),10);
         var name=this.getAttribute('data-name');
-        var a=m.data.apis[idx];
-        if(!a) return;
-        var v=(this.value||'').trim();
-        if(!a.alias) a.alias={};
-        if(v&&v!==name) a.alias[name]=v;
-        else delete a.alias[name];
+        var gm=groupModel(g,g.upstreamIds[k],name);
+        if(gm) gm.name=this.value;
       };
     }
-
-    var cbs=document.querySelectorAll('#overlay [data-m]');
+    var cbs=document.querySelectorAll('#overlay [data-gm]');
     for(var k=0;k<cbs.length;k++){
       cbs[k].onchange=function(){
-        var idx=parseInt(this.getAttribute('data-m'),10);
+        var k2=parseInt(this.getAttribute('data-gk'),10);
         var name=this.getAttribute('data-name');
-        var a=m.data.apis[idx];
-        if(!a) return;
-        var list=(a.models||[]).slice();
-        var pos=list.indexOf(name);
-        if(this.checked){ if(pos<0) list.push(name); }
-        else if(pos>=0){ list.splice(pos,1); }
-        a.models=list;
-        updateModelCount(idx);
+        var upId=g.upstreamIds[k2];
+        if(this.checked){
+          if(!groupModel(g,upId,name)) g.models.push({upstreamId:upId, model:name, name:''});
+        }else{
+          g.models=(g.models||[]).filter(function(x){return !(x.upstreamId===upId&&x.model===name);});
+        }
+        renderModal();
       };
     }
     var fs=document.querySelectorAll('#overlay .mfilter');
     for(var q=0;q<fs.length;q++){
       fs[q].oninput=function(){
-        filterModels(parseInt(this.getAttribute('data-i'),10),this.value);
+        filterGroupModels(parseInt(this.getAttribute('data-gk'),10),this.value);
       };
     }
-    var mas=document.querySelectorAll('#overlay [id^=ma_]');
-    for(var z=0;z<mas.length;z++){
-      mas[z].onkeydown=function(e){
-        if(e.key==='Enter'){ e.preventDefault(); addApiModel(parseInt(this.id.substring(3),10)); }
+    var prT=document.querySelectorAll('#overlay .pr-toggle');
+    for(var p1=0;p1<prT.length;p1++){
+      prT[p1].onclick=function(){ prToggle(this.getAttribute('data-bkey')); };
+    }
+    var prA=document.querySelectorAll('#overlay .pr-add');
+    for(var p2=0;p2<prA.length;p2++){
+      prA[p2].onclick=function(){ prAddRule(this.getAttribute('data-bkey')); };
+    }
+    var prD=document.querySelectorAll('#overlay .pr-del');
+    for(var p3=0;p3<prD.length;p3++){
+      prD[p3].onclick=function(){
+        prDelRule(this.getAttribute('data-bkey'), parseInt(this.getAttribute('data-ri'),10));
       };
     }
+    var prE=document.querySelectorAll('#overlay .pr-find-ed, #overlay .pr-rep-ed');
+    for(var p4=0;p4<prE.length;p4++){
+      prE[p4].oninput=function(){
+        var bk=this.getAttribute('data-bkey');
+        var ri=parseInt(this.getAttribute('data-ri'),10);
+        var cut=bk.indexOf('|');
+        if(cut<0) return;
+        var rs=prDraftFor(g, bk.substring(0,cut), bk.substring(cut+1));
+        if(!rs[ri]) return;
+        if(String(this.className).indexOf('pr-find-ed')>=0) rs[ri].find=this.value;
+        else rs[ri].replace=this.value;
+      };
+    }
+  } else if(m.type==='upstream'){
+    var u=m.data;
+    var bind=function(id,fn){ var el=document.getElementById(id); if(el) el.oninput=fn; };
+    bind('up_name',function(){ u.name=this.value; });
+    bind('up_baseUrl',function(){ u.baseUrl=this.value; });
+    bind('up_apiKey',function(){ u.apiKey=this.value; });
+    bind('up_dailyLimitM',function(){ u.dailyLimitM=Math.max(0,parseFloat(this.value)||0); });
+    var ma=document.getElementById('up_ma');
+    if(ma) ma.onkeydown=function(e){ if(e.key==='Enter'){ e.preventDefault(); addUpModel(); } };
   }
-}
-
-function addApi(){
-  MODAL.data.apis.push({id:'',name:'',baseUrl:'',apiKey:'',models:[],available:[],alias:{},dailyLimitM:0});
-  renderModal();
-}
-function removeApi(i){
-  MODAL.data.apis.splice(i,1);
-  renderModal();
-}
-function moveApi(i,d){
-  var list=MODAL&&MODAL.data&&MODAL.data.apis;
-  if(!list) return;
-  var j=i+d;
-  if(j<0||j>=list.length) return;
-  var t=list[i]; list[i]=list[j]; list[j]=t;
-  renderModal();
 }
 
 function editGroup(i){
   var g=null;
   if(i===null||i===undefined){
-    g={id:'',name:'',prefix:'',apis:[]};
+    g={id:'',name:'',prefix:'',upstreamIds:[],models:[]};
   }else{
     g=clone(CFG.groups[i]);
-    if(!g.apis) g.apis=[];
+    if(!g.upstreamIds) g.upstreamIds=[];
+    if(!g.models) g.models=[];
   }
   MODAL={type:'group',index:i,data:g};
   renderModal();
@@ -1230,15 +1576,38 @@ function saveGroup(){
   g.name=(g.name||'').trim();
   if(!g.name){ toast('请填写分组名称',true); return; }
   g.prefix=(g.prefix||'').trim();
+  if(!g.models) g.models=[];
+  if(!g.upstreamIds) g.upstreamIds=[];
+  var uids=[];
+  for(var i=0;i<g.upstreamIds.length;i++){
+    var id=g.upstreamIds[i];
+    if(!upById(id)||uids.indexOf(id)>=0) continue;
+    uids.push(id);
+  }
+  g.upstreamIds=uids;
+  var ms=[], seen={};
+  for(var k=0;k<g.models.length;k++){
+    var gm=g.models[k];
+    if(!gm||uids.indexOf(gm.upstreamId)<0||!gm.model) continue;
+    var sig=gm.upstreamId+'\u0000'+gm.model;
+    if(seen[sig]) continue;
+    seen[sig]=true;
+    var nm=String(gm.name||'').trim();
+    ms.push({upstreamId:gm.upstreamId, model:gm.model, name:(nm===gm.model?'':nm)});
+  }
+  g.models=ms;
+  var rules=collectGroupPromptRules(g);
   var payload=clone(CFG);
   delete payload.usage;
   var list=payload.groups||[];
+  var gsave=clone(g);
   if(MODAL.index===null||MODAL.index===undefined){
-    list.push(g);
+    list.push(gsave);
   }else{
-    list[MODAL.index]=g;
+    list[MODAL.index]=gsave;
   }
   payload.groups=list;
+  payload.promptRules=rules;
   sendConfig(payload,'分组已保存');
 }
 

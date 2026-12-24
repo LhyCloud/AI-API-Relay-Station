@@ -181,31 +181,52 @@ const Group* findGroup(const Config& cfg, const std::string& id) {
     return nullptr;
 }
 
-bool apiHasModel(const ApiEndpoint& api, const std::string& model) {
-    for (std::size_t i = 0; i < api.models.size(); ++i) {
-        if (api.models[i] == model) return true;
+const Upstream* findUpstream(const Config& cfg, const std::string& id) {
+    for (std::size_t i = 0; i < cfg.upstreams.size(); ++i) {
+        if (cfg.upstreams[i].id == id) return &cfg.upstreams[i];
     }
-    return false;
+    return nullptr;
 }
 
 struct Route {
     bool ok = false;
     const Group* group = nullptr;
-    const ApiEndpoint* api = nullptr;
+    const Upstream* up = nullptr;
     std::string model;    // 上游模型名
     std::string exposed;  // 对外名称（不含分组前缀）
-    bool trippedFallback = false;  // 组内 API 全部熔断，回落第一个
+    bool trippedFallback = false;  // 组内上游全部熔断，回落第一个
 };
 
-std::string exposedName(const ApiEndpoint& a, const std::string& upstream) {
-    std::map<std::string, std::string>::const_iterator it = a.alias.find(upstream);
-    return it == a.alias.end() ? upstream : it->second;
+// 分组里选中的一个模型绑定（上游 + 上游模型名 + 对外名称）
+struct Binding {
+    const Upstream* up = nullptr;
+    const GroupModel* gm = nullptr;
+};
+
+std::string exposedOf(const GroupModel& gm) { return gm.name.empty() ? gm.model : gm.name; }
+
+// 组内对该对外名称的所有候选，顺序 = 分组内的上游顺序 + 该上游下选中的模型顺序
+void collectBindings(const Config& cfg, const Group& g, const std::string& wanted,
+                     std::vector<Binding>& out) {
+    for (std::size_t ui = 0; ui < g.upstreamIds.size(); ++ui) {
+        const Upstream* u = findUpstream(cfg, g.upstreamIds[ui]);
+        if (!u) continue;
+        for (std::size_t m = 0; m < g.models.size(); ++m) {
+            const GroupModel& gm = g.models[m];
+            if (gm.upstreamId != u->id) continue;
+            if (exposedOf(gm) != wanted) continue;
+            Binding b;
+            b.up = u;
+            b.gm = &gm;
+            out.push_back(b);
+        }
+    }
 }
 
-bool apiOverQuota(Store& store, const ApiEndpoint& a) {
-    if (a.dailyLimitM <= 0) return false;
-    long long limit = (long long)(a.dailyLimitM * 1000000.0 + 0.5);
-    return store.apiUsedToday(a.id) >= limit;
+bool upstreamOverQuota(Store& store, const Upstream& u) {
+    if (u.dailyLimitM <= 0) return false;
+    long long limit = (long long)(u.dailyLimitM * 1000000.0 + 0.5);
+    return store.apiUsedToday(u.id) >= limit;
 }
 
 int failCountOf(const std::map<std::string, int>& fails, const std::string& apiId) {
@@ -213,25 +234,10 @@ int failCountOf(const std::map<std::string, int>& fails, const std::string& apiI
     return it == fails.end() ? 0 : it->second;
 }
 
-// 该 API 是否提供对外名称为 wanted 的模型；成立时给出上游真名
-bool apiServes(const ApiEndpoint& a, const std::string& wanted, std::string& upstream) {
-    if (a.models.empty()) {   // 未配置模型清单：按同名直接透传
-        upstream = wanted;
-        return true;
-    }
-    for (std::size_t m = 0; m < a.models.size(); ++m) {
-        if (exposedName(a, a.models[m]) == wanted) {
-            upstream = a.models[m];
-            return true;
-        }
-    }
-    return false;
-}
-
 /* 选路规则
  * 1. 模型名必须带分组前缀；不带前缀一律视为模型不存在（不自动挑组）
  * 2. 前缀只认该用户被授权的分组，且按面板中自上而下的顺序取第一个匹配的分组
- * 3. 组内按 API 顺序取第一个「提供该对外名称 + 今日额度未用尽 + 未熔断」的
+ * 3. 组内按上游顺序取第一个「选中该模型 + 今日额度未用尽 + 未熔断」的
  * 4. 组内全部上游都熔断时，回落到组内第一个提供该模型的上游（不跨组）
  */
 Route resolveRoute(const Config& cfg, const User& user, const std::string& requested,
@@ -261,21 +267,21 @@ Route resolveRoute(const Config& cfg, const User& user, const std::string& reque
     }
     if (!group) return r;   // 必须带组前缀，找不到就是 404
 
+    std::vector<Binding> cands;
+    collectBindings(cfg, *group, wanted, cands);
     Route fallback;
-    for (std::size_t k = 0; k < group->apis.size(); ++k) {
-        const ApiEndpoint& a = group->apis[k];
-        std::string upstream;
-        if (!apiServes(a, wanted, upstream)) continue;
-        if (apiOverQuota(store, a)) {
+    for (std::size_t k = 0; k < cands.size(); ++k) {
+        const Upstream& u = *cands[k].up;
+        if (upstreamOverQuota(store, u)) {
             quotaBlocked = true;
             continue;
         }
-        if (failLimit > 0 && failCountOf(fails, a.id) >= failLimit) {
+        if (failLimit > 0 && failCountOf(fails, u.id) >= failLimit) {
             if (!fallback.ok) {
                 fallback.ok = true;
                 fallback.group = group;
-                fallback.api = &a;
-                fallback.model = upstream;
+                fallback.up = &u;
+                fallback.model = cands[k].gm->model;
                 fallback.exposed = wanted;
                 fallback.trippedFallback = true;
             }
@@ -283,8 +289,8 @@ Route resolveRoute(const Config& cfg, const User& user, const std::string& reque
         }
         r.ok = true;
         r.group = group;
-        r.api = &a;
-        r.model = upstream;
+        r.up = &u;
+        r.model = cands[k].gm->model;
         r.exposed = wanted;
         return r;
     }
@@ -293,27 +299,85 @@ Route resolveRoute(const Config& cfg, const User& user, const std::string& reque
     return r;
 }
 
-// 组内下一个可用候选（跳过指定 API），用于 failLimit=0 时立即顺延一次
-Route nextInGroup(const Group& g, const std::string& wanted, const std::string& skipApiId,
-                  Store& store, bool& quotaBlocked) {
+// 组内下一个可用候选（跳过指定上游），用于 failLimit=0 时立即顺延一次
+Route nextInGroup(const Config& cfg, const Group& g, const std::string& wanted,
+                  const std::string& skipUpstreamId, Store& store, bool& quotaBlocked) {
     Route r;
-    for (std::size_t k = 0; k < g.apis.size(); ++k) {
-        const ApiEndpoint& a = g.apis[k];
-        if (!skipApiId.empty() && a.id == skipApiId) continue;
-        std::string upstream;
-        if (!apiServes(a, wanted, upstream)) continue;
-        if (apiOverQuota(store, a)) {
+    std::vector<Binding> cands;
+    collectBindings(cfg, g, wanted, cands);
+    for (std::size_t k = 0; k < cands.size(); ++k) {
+        const Upstream& u = *cands[k].up;
+        if (!skipUpstreamId.empty() && u.id == skipUpstreamId) continue;
+        if (upstreamOverQuota(store, u)) {
             quotaBlocked = true;
             continue;
         }
         r.ok = true;
         r.group = &g;
-        r.api = &a;
-        r.model = upstream;
+        r.up = &u;
+        r.model = cands[k].gm->model;
         r.exposed = wanted;
         return r;
     }
     return r;
+}
+
+// 提示词替换（0.1.0）：只改 system 消息的文本内容；tools / tool_choice / tool 消息 / 其它角色
+// 的消息一律原样转发，保证工具提示词不受影响。
+std::string applyRulesToText(const std::vector<const PromptRule*>& rules, const std::string& text) {
+    std::string out = text;
+    for (std::size_t i = 0; i < rules.size(); ++i) {
+        const PromptRule& r = *rules[i];
+        if (r.find.empty()) out = r.replace;                       // 整段替换
+        else out = util::replaceAll(out, r.find, r.replace);       // 查找替换（可留空=删除）
+    }
+    return out;
+}
+
+bool applyPromptRules(const Config& cfg, const std::string& model, json::Value& body) {
+    if (cfg.promptRules.empty()) return false;
+    std::vector<const PromptRule*> rules;
+    for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
+        const PromptRule& r = cfg.promptRules[i];
+        if (r.model == "*" || r.model == model) rules.push_back(&r);
+    }
+    if (rules.empty()) return false;
+    if (!body.has("messages")) return false;
+    json::Value& msgs = body["messages"];
+    if (!msgs.isArray()) return false;
+    bool changed = false;
+    for (std::size_t m = 0; m < msgs.size(); ++m) {
+        json::Value& msg = msgs.at(m);
+        if (!msg.isObject()) continue;
+        if (!util::iequals(msg.get("role").asString(), "system")) continue;
+        if (!msg.has("content")) continue;
+        json::Value& content = msg["content"];
+        if (content.isString()) {
+            std::string before = content.asString();
+            std::string after = applyRulesToText(rules, before);
+            if (after != before) {
+                content = json::Value::str(after);
+                changed = true;
+            }
+        } else if (content.isArray()) {
+            // 多段内容：只改 type=text（或未写 type）的文本片段，图片等其它片段不动
+            for (std::size_t p = 0; p < content.size(); ++p) {
+                json::Value& part = content.at(p);
+                if (!part.isObject() || !part.has("text")) continue;
+                std::string type = part.get("type").asString();
+                if (!type.empty() && !util::iequals(type, "text") && !util::iequals(type, "input_text")) continue;
+                json::Value& tv = part["text"];
+                if (!tv.isString()) continue;
+                std::string before = tv.asString();
+                std::string after = applyRulesToText(rules, before);
+                if (after != before) {
+                    tv = json::Value::str(after);
+                    changed = true;
+                }
+            }
+        }
+    }
+    return changed;
 }
 
 void handleModels(SOCKET s, const Config& cfg, const User& user) {
@@ -323,18 +387,17 @@ void handleModels(SOCKET s, const Config& cfg, const User& user) {
         const Group* g = findGroup(cfg, user.groupIds[i]);
         if (!g) continue;
         std::string prefix = g->prefix.empty() ? (g->name + "/") : g->prefix;
-        for (std::size_t k = 0; k < g->apis.size(); ++k) {
-            const ApiEndpoint& a = g->apis[k];
-            for (std::size_t m = 0; m < a.models.size(); ++m) {
-                std::string id = prefix + exposedName(a, a.models[m]);
-                if (!seen.insert(id).second) continue;
-                json::Value item = json::Value::object();
-                item.set("id", json::Value::str(id));
-                item.set("object", json::Value::str("model"));
-                item.set("created", json::Value::integer(0));
-                item.set("owned_by", json::Value::str(g->name));
-                data.push(item);
-            }
+        for (std::size_t m = 0; m < g->models.size(); ++m) {
+            const GroupModel& gm = g->models[m];
+            if (!findUpstream(cfg, gm.upstreamId)) continue;
+            std::string id = prefix + exposedOf(gm);
+            if (!seen.insert(id).second) continue;
+            json::Value item = json::Value::object();
+            item.set("id", json::Value::str(id));
+            item.set("object", json::Value::str("model"));
+            item.set("created", json::Value::integer(0));
+            item.set("owned_by", json::Value::str(g->name));
+            data.push(item);
         }
     }
     json::Value root = json::Value::object();
@@ -390,7 +453,7 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
     bool quotaBlocked = false;
     std::map<std::string, int> fails = store.apiFailMap();
     Route route = resolveRoute(cfg, user, requested, store, fails, quotaBlocked);
-    if (!route.ok || !route.api) {
+    if (!route.ok || !route.up) {
         if (quotaBlocked) {
             jsonError(s, 429, "所有上游 API 今日额度已用尽", "insufficient_quota", "insufficient_quota");
         } else {
@@ -404,29 +467,44 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
 
     // 组内提供该模型的上游全部熔断：本轮清零，从第一个重新开始按规则切换
     if (route.trippedFallback) {
-        for (std::size_t k = 0; k < route.group->apis.size(); ++k) {
-            const ApiEndpoint& a = route.group->apis[k];
-            std::string up;
-            if (apiServes(a, route.exposed, up)) store.resetApiFails(a.id);
+        std::vector<Binding> cands;
+        collectBindings(cfg, *route.group, route.exposed, cands);
+        for (std::size_t k = 0; k < cands.size(); ++k) {
+            store.resetApiFails(cands[k].up->id);
         }
         logLine("组内上游全部熔断，重置异常计数后从 " + route.group->name + "/" +
-                route.api->name + " 重新开始");
+                route.up->name + " 重新开始");
     }
     // 阈值为 0 时不熔断，但异常要立即顺延一次，因此第一跳先不把响应发给客户端
     bool deferFirst = (failLimit == 0);
     bool retried = false;
 
+    // 提示词替换：只在命中该模型的规则时改写请求体，否则原样转发原始字节
+    bool promptPatched = applyPromptRules(cfg, requested, body);
+    if (promptPatched) {
+        static std::mutex logMu;
+        static std::set<std::string> logged;
+        bool firstTime = false;
+        {
+            std::lock_guard<std::mutex> lock(logMu);
+            firstTime = logged.insert(requested).second;
+        }
+        if (firstTime) logLine("提示词替换已生效：" + requested + "（只改 system 消息，工具定义与 tool 消息原样转发）");
+    }
+
     for (;;) {
         std::string forwardBody = req.body;
+        bool needDump = promptPatched;
         if (requested != route.model) {
             body.set("model", json::Value::str(route.model));
-            forwardBody = body.dump(0);
+            needDump = true;
         }
-        std::string via = route.group->name + "/" + route.api->name;
+        if (needDump) forwardBody = body.dump(0);
+        std::string via = route.group->name + "/" + route.up->name;
         std::string statModel = route.group->prefix + route.exposed;
 
         RelayOutcome out = relayUpstream(s, req.method, req.path, req.query, forwardBody,
-                                         *route.api, wantStream, deferFirst && !retried);
+                                         *route.up, wantStream, deferFirst && !retried);
         bool failed = (!out.started) || (!out.ok);
 
         if (failed) {
@@ -437,7 +515,7 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
                 fault = (st >= 500) || st == 401 || st == 403 || st == 404 ||
                         st == 408 || st == 409 || st == 429;
             }
-            int n = fault ? store.recordApiFailure(route.api->id, statModel) : 0;
+            int n = fault ? store.recordApiFailure(route.up->id, statModel) : 0;
             std::string detail = out.started ? ("上游返回 " + std::to_string(out.status))
                                              : ("上游无响应: " + out.error);
             logLine(user.name + "  " + requested + " via " + via + " -> " + detail +
@@ -447,12 +525,12 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
 
             if (fault && failLimit == 0 && !retried) {
                 bool nextQuotaBlocked = false;
-                Route next = nextInGroup(*route.group, route.exposed, route.api->id, store,
+                Route next = nextInGroup(cfg, *route.group, route.exposed, route.up->id, store,
                                          nextQuotaBlocked);
                 if (next.ok) {
                     retried = true;
                     route = next;
-                    logLine("异常重试：改投 " + route.group->name + "/" + route.api->name);
+                    logLine("异常重试：改投 " + route.group->name + "/" + route.up->name);
                     continue;
                 }
             }
@@ -466,14 +544,14 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
             return;
         }
 
-        store.recordApiSuccess(route.api->id);
+        store.recordApiSuccess(route.up->id);
         if (out.deferred) {
             sendResponse(s, out.status, out.contentType.empty() ? "application/json" : out.contentType,
                          out.body);
         }
         long long total = out.promptTokens + out.completionTokens;
         store.recordUsage(user.id, statModel, out.promptTokens, out.completionTokens);
-        store.recordApiUsage(route.api->id, total);
+        store.recordApiUsage(route.up->id, total);
         logLine(user.name + "  " + util::formatCount(out.promptTokens) + "+" +
                 util::formatCount(out.completionTokens) + " tokens  " + statModel +
                 "  via " + via + (retried ? "（异常重试）" : "") +
@@ -714,6 +792,25 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
         std::string saveErr = store.lastSaveError();
         st.set("saveError", json::Value::str(saveErr));
         root.set("settings", st);
+        json::Value ups = json::Value::array();
+        for (std::size_t i = 0; i < cfg.upstreams.size(); ++i) {
+            const Upstream& u = cfg.upstreams[i];
+            json::Value uj = json::Value::object();
+            uj.set("id", json::Value::str(u.id));
+            uj.set("name", json::Value::str(u.name));
+            uj.set("baseUrl", json::Value::str(u.baseUrl));
+            uj.set("apiKey", json::Value::str(u.apiKey));
+            json::Value av = json::Value::array();
+            for (std::size_t m = 0; m < u.available.size(); ++m) av.push(json::Value::str(u.available[m]));
+            uj.set("available", av);
+            uj.set("dailyLimitM", json::Value::number(u.dailyLimitM));
+            int n = fails.count(u.id) ? fails[u.id] : 0;
+            bool tripped = cfg.settings.failLimit > 0 && n >= cfg.settings.failLimit;
+            uj.set("fails", json::Value::integer(n));
+            uj.set("tripped", json::Value::boolean(tripped));
+            ups.push(uj);
+        }
+        root.set("upstreams", ups);
         json::Value groups = json::Value::array();
         for (std::size_t i = 0; i < cfg.groups.size(); ++i) {
             const Group& g = cfg.groups[i];
@@ -721,38 +818,30 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
             gj.set("id", json::Value::str(g.id));
             gj.set("name", json::Value::str(g.name));
             gj.set("prefix", json::Value::str(g.prefix));
-            json::Value apis = json::Value::array();
-            std::string activeApi;
-            for (std::size_t k = 0; k < g.apis.size(); ++k) {
-                const ApiEndpoint& a = g.apis[k];
-                json::Value aj = json::Value::object();
-                aj.set("id", json::Value::str(a.id));
-                aj.set("name", json::Value::str(a.name));
-                aj.set("baseUrl", json::Value::str(a.baseUrl));
-                aj.set("apiKey", json::Value::str(a.apiKey));
-                json::Value ms = json::Value::array();
-                for (std::size_t m = 0; m < a.models.size(); ++m) ms.push(json::Value::str(a.models[m]));
-                aj.set("models", ms);
-                json::Value av = json::Value::array();
-                for (std::size_t m = 0; m < a.available.size(); ++m) av.push(json::Value::str(a.available[m]));
-                aj.set("available", av);
-                json::Value al = json::Value::object();
-                for (std::map<std::string, std::string>::const_iterator mi = a.alias.begin(); mi != a.alias.end(); ++mi) {
-                    al.set(mi->first, json::Value::str(mi->second));
-                }
-                aj.set("alias", al);
-                aj.set("dailyLimitM", json::Value::number(a.dailyLimitM));
-                int n = fails.count(a.id) ? fails[a.id] : 0;
-                bool tripped = cfg.settings.failLimit > 0 && n >= cfg.settings.failLimit;
-                aj.set("fails", json::Value::integer(n));
-                aj.set("tripped", json::Value::boolean(tripped));
-                if (activeApi.empty() && !tripped) activeApi = a.id;
-                apis.push(aj);
+            json::Value uids = json::Value::array();
+            for (std::size_t k = 0; k < g.upstreamIds.size(); ++k) {
+                uids.push(json::Value::str(g.upstreamIds[k]));
             }
-            gj.set("apis", apis);
-            // 当前在用的上游：组内第一个未熔断的 API；全熔断时回落第一个
-            if (activeApi.empty() && !g.apis.empty()) activeApi = g.apis[0].id;
-            gj.set("activeApi", json::Value::str(activeApi));
+            gj.set("upstreamIds", uids);
+            json::Value ms = json::Value::array();
+            for (std::size_t k = 0; k < g.models.size(); ++k) {
+                const GroupModel& gm = g.models[k];
+                json::Value mj = json::Value::object();
+                mj.set("upstreamId", json::Value::str(gm.upstreamId));
+                mj.set("model", json::Value::str(gm.model));
+                mj.set("name", json::Value::str(gm.name));
+                ms.push(mj);
+            }
+            gj.set("models", ms);
+            // 当前在用的上游：组内第一个未熔断的上游；全熔断时回落第一个
+            std::string activeUp;
+            for (std::size_t k = 0; k < g.upstreamIds.size(); ++k) {
+                int n = fails.count(g.upstreamIds[k]) ? fails[g.upstreamIds[k]] : 0;
+                bool tripped = cfg.settings.failLimit > 0 && n >= cfg.settings.failLimit;
+                if (activeUp.empty() && !tripped) activeUp = g.upstreamIds[k];
+            }
+            if (activeUp.empty() && !g.upstreamIds.empty()) activeUp = g.upstreamIds[0];
+            gj.set("activeUpstream", json::Value::str(activeUp));
             groups.push(gj);
         }
         root.set("groups", groups);
@@ -775,6 +864,16 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
             users.push(uj);
         }
         root.set("users", users);
+        json::Value prj = json::Value::array();
+        for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
+            const PromptRule& rule = cfg.promptRules[i];
+            json::Value r = json::Value::object();
+            r.set("model", json::Value::str(rule.model));
+            r.set("find", json::Value::str(rule.find));
+            r.set("replace", json::Value::str(rule.replace));
+            prj.push(r);
+        }
+        root.set("promptRules", prj);
         root.set("usage", store.stats(queryInt(req.query, "days", 14),
                                       queryInt(req.query, "offset", 0)));
         sendResponse(s, 200, "application/json; charset=utf-8", root.dump(2));
