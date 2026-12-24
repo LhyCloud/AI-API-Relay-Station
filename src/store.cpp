@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace {
 
@@ -33,6 +34,7 @@ json::Value toJson(const Group& g) {
         m.set("upstreamId", json::Value::str(g.models[i].upstreamId));
         m.set("model", json::Value::str(g.models[i].model));
         m.set("name", json::Value::str(g.models[i].name));
+        m.set("promptId", json::Value::str(g.models[i].promptId));
         ms.push(m);
     }
     o.set("models", ms);
@@ -84,6 +86,7 @@ Group groupFromJson(const json::Value& o) {
         gm.upstreamId = m.get("upstreamId").asString();
         gm.model = m.get("model").asString();
         gm.name = m.get("name").asString();
+        gm.promptId = util::trim(m.get("promptId").asString());
         if (!gm.upstreamId.empty() && !gm.model.empty()) g.models.push_back(gm);
     }
     return g;
@@ -259,18 +262,143 @@ bool Store::parseLocked(const std::string& text) {
     const json::Value& users = root.get("users");
     cfg_.users.clear();
     for (std::size_t i = 0; i < users.size(); ++i) cfg_.users.push_back(userFromJson(users.at(i)));
-    cfg_.promptRules.clear();
-    const json::Value& pr = root.get("promptRules");
-    for (std::size_t i = 0; i < pr.size(); ++i) {
-        const json::Value& r = pr.at(i);
-        if (!r.isObject()) continue;
-        PromptRule rule;
-        rule.model = util::trim(r.get("model").asString());
-        rule.find = r.get("find").asString();
-        rule.replace = r.get("replace").asString();
-        if (rule.model.empty()) continue;
-        if (rule.find.empty() && rule.replace.empty()) continue;
-        cfg_.promptRules.push_back(rule);
+    cfg_.promptConfigs.clear();
+    if (root.get("promptConfigs").isArray()) {
+        const json::Value& pcs = root.get("promptConfigs");
+        for (std::size_t i = 0; i < pcs.size(); ++i) {
+            const json::Value& po = pcs.at(i);
+            if (!po.isObject()) continue;
+            PromptConfig pc;
+            pc.id = util::trim(po.get("id").asString());
+            pc.name = util::trim(po.get("name").asString());
+            const json::Value& rs = po.get("rules");
+            for (std::size_t j = 0; j < rs.size(); ++j) {
+                const json::Value& ro = rs.at(j);
+                if (!ro.isObject()) continue;
+                PromptRule rule;
+                rule.find = ro.get("find").asString();
+                rule.replace = ro.get("replace").asString();
+                if (rule.find.empty() && rule.replace.empty()) continue;
+                pc.rules.push_back(rule);
+            }
+            if (pc.name.empty()) pc.name = "提示词配置";
+            bool dup = false;
+            for (std::size_t j = 0; j < cfg_.promptConfigs.size(); ++j) {
+                if (!pc.id.empty() && cfg_.promptConfigs[j].id == pc.id) { dup = true; break; }
+            }
+            if (pc.id.empty() || dup) {
+                for (;;) {
+                    std::string nid = makeId("p");
+                    bool used = false;
+                    for (std::size_t j = 0; j < cfg_.promptConfigs.size(); ++j) {
+                        if (cfg_.promptConfigs[j].id == nid) { used = true; break; }
+                    }
+                    if (!used) { pc.id = nid; break; }
+                }
+            }
+            cfg_.promptConfigs.push_back(pc);
+        }
+    } else if (root.get("promptRules").isArray()) {
+        // 旧版（0.1.0）按模型名匹配的 promptRules 自动迁移成提示词配置：
+        // 每个模型名一份配置（合并该模型的规则和 "*" 规则），绑定到对外模型名匹配的模型，
+        // 剩下的模型归到一份 "*" 配置。
+        const json::Value& pr = root.get("promptRules");
+        struct LegacyRule { std::string model, find, replace; };
+        std::vector<LegacyRule> legacy;
+        for (std::size_t i = 0; i < pr.size(); ++i) {
+            const json::Value& r = pr.at(i);
+            if (!r.isObject()) continue;
+            LegacyRule lr;
+            lr.model = util::trim(r.get("model").asString());
+            lr.find = r.get("find").asString();
+            lr.replace = r.get("replace").asString();
+            if (lr.model.empty()) continue;
+            if (lr.find.empty() && lr.replace.empty()) continue;
+            legacy.push_back(lr);
+        }
+        if (!legacy.empty()) {
+            migrated = true;
+            std::vector<std::string> keys;  // 除 "*" 外的模型名
+            for (std::size_t i = 0; i < legacy.size(); ++i) {
+                if (legacy[i].model == "*") continue;
+                bool has = false;
+                for (std::size_t j = 0; j < keys.size(); ++j) {
+                    if (keys[j] == legacy[i].model) { has = true; break; }
+                }
+                if (!has) keys.push_back(legacy[i].model);
+            }
+            std::string wildcardId;
+            std::vector<std::pair<std::string, std::string> > keyIds;  // 模型名 -> 配置 id
+            for (std::size_t k = 0; k < keys.size(); ++k) {
+                PromptConfig pc;
+                pc.name = keys[k];
+                for (;;) {
+                    pc.id = makeId("p");
+                    bool used = false;
+                    for (std::size_t j = 0; j < cfg_.promptConfigs.size(); ++j) {
+                        if (cfg_.promptConfigs[j].id == pc.id) { used = true; break; }
+                    }
+                    if (!used) break;
+                }
+                for (std::size_t i = 0; i < legacy.size(); ++i) {
+                    if (legacy[i].model != keys[k] && legacy[i].model != "*") continue;
+                    PromptRule rule;
+                    rule.find = legacy[i].find;
+                    rule.replace = legacy[i].replace;
+                    pc.rules.push_back(rule);
+                }
+                cfg_.promptConfigs.push_back(pc);
+                keyIds.push_back(std::make_pair(keys[k], pc.id));
+            }
+            bool hasStar = false;
+            for (std::size_t i = 0; i < legacy.size(); ++i) {
+                if (legacy[i].model == "*") { hasStar = true; break; }
+            }
+            if (hasStar) {
+                PromptConfig pc;
+                pc.name = "全部模型";
+                for (;;) {
+                    pc.id = makeId("p");
+                    bool used = false;
+                    for (std::size_t j = 0; j < cfg_.promptConfigs.size(); ++j) {
+                        if (cfg_.promptConfigs[j].id == pc.id) { used = true; break; }
+                    }
+                    if (!used) break;
+                }
+                for (std::size_t i = 0; i < legacy.size(); ++i) {
+                    if (legacy[i].model != "*") continue;
+                    PromptRule rule;
+                    rule.find = legacy[i].find;
+                    rule.replace = legacy[i].replace;
+                    pc.rules.push_back(rule);
+                }
+                wildcardId = pc.id;
+                cfg_.promptConfigs.push_back(pc);
+            }
+            for (std::size_t gi = 0; gi < cfg_.groups.size(); ++gi) {
+                Group& g = cfg_.groups[gi];
+                for (std::size_t j = 0; j < g.models.size(); ++j) {
+                    std::string exposed = g.prefix + (g.models[j].name.empty() ? g.models[j].model : g.models[j].name);
+                    std::string pid;
+                    for (std::size_t c = 0; c < keyIds.size(); ++c) {
+                        if (keyIds[c].first == exposed) { pid = keyIds[c].second; break; }
+                    }
+                    if (pid.empty() && !wildcardId.empty()) pid = wildcardId;
+                    g.models[j].promptId = pid;
+                }
+            }
+        }
+    }
+    for (std::size_t gi = 0; gi < cfg_.groups.size(); ++gi) {
+        Group& g = cfg_.groups[gi];
+        for (std::size_t j = 0; j < g.models.size(); ++j) {
+            if (g.models[j].promptId.empty()) continue;
+            bool found = false;
+            for (std::size_t c = 0; c < cfg_.promptConfigs.size(); ++c) {
+                if (cfg_.promptConfigs[c].id == g.models[j].promptId) { found = true; break; }
+            }
+            if (!found) g.models[j].promptId.clear();
+        }
     }
     const json::Value& usage = root.get("usage");
     usage_.clear();
@@ -524,16 +652,23 @@ bool Store::save() {
     json::Value users = json::Value::array();
     for (std::size_t i = 0; i < cfg.users.size(); ++i) users.push(toJson(cfg.users[i]));
     root.set("users", users);
-    json::Value prj = json::Value::array();
-    for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
-        const PromptRule& rule = cfg.promptRules[i];
-        json::Value r = json::Value::object();
-        r.set("model", json::Value::str(rule.model));
-        r.set("find", json::Value::str(rule.find));
-        r.set("replace", json::Value::str(rule.replace));
-        prj.push(r);
+    json::Value pcs = json::Value::array();
+    for (std::size_t i = 0; i < cfg.promptConfigs.size(); ++i) {
+        const PromptConfig& pc = cfg.promptConfigs[i];
+        json::Value po = json::Value::object();
+        po.set("id", json::Value::str(pc.id));
+        po.set("name", json::Value::str(pc.name));
+        json::Value rs = json::Value::array();
+        for (std::size_t j = 0; j < pc.rules.size(); ++j) {
+            json::Value r = json::Value::object();
+            r.set("find", json::Value::str(pc.rules[j].find));
+            r.set("replace", json::Value::str(pc.rules[j].replace));
+            rs.push(r);
+        }
+        po.set("rules", rs);
+        pcs.push(po);
     }
-    root.set("promptRules", prj);
+    root.set("promptConfigs", pcs);
     json::Value ua = json::Value::array();
     for (std::map<std::string, UsageBucket>::const_iterator it = usage.begin(); it != usage.end(); ++it) {
         json::Value b = json::Value::object();

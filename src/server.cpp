@@ -192,6 +192,7 @@ struct Route {
     bool ok = false;
     const Group* group = nullptr;
     const Upstream* up = nullptr;
+    const GroupModel* gm = nullptr;  // 命中的模型绑定（取提示词配置）
     std::string model;    // 上游模型名
     std::string exposed;  // 对外名称（不含分组前缀）
     bool trippedFallback = false;  // 组内上游全部熔断，回落第一个
@@ -281,6 +282,7 @@ Route resolveRoute(const Config& cfg, const User& user, const std::string& reque
                 fallback.ok = true;
                 fallback.group = group;
                 fallback.up = &u;
+                fallback.gm = cands[k].gm;
                 fallback.model = cands[k].gm->model;
                 fallback.exposed = wanted;
                 fallback.trippedFallback = true;
@@ -290,6 +292,7 @@ Route resolveRoute(const Config& cfg, const User& user, const std::string& reque
         r.ok = true;
         r.group = group;
         r.up = &u;
+        r.gm = cands[k].gm;
         r.model = cands[k].gm->model;
         r.exposed = wanted;
         return r;
@@ -315,6 +318,7 @@ Route nextInGroup(const Config& cfg, const Group& g, const std::string& wanted,
         r.ok = true;
         r.group = &g;
         r.up = &u;
+        r.gm = cands[k].gm;
         r.model = cands[k].gm->model;
         r.exposed = wanted;
         return r;
@@ -322,7 +326,7 @@ Route nextInGroup(const Config& cfg, const Group& g, const std::string& wanted,
     return r;
 }
 
-// 提示词替换（0.1.0）：只改 system 消息的文本内容；tools / tool_choice / tool 消息 / 其它角色
+// 提示词替换：只改 system 消息的文本内容；tools / tool_choice / tool 消息 / 其它角色
 // 的消息一律原样转发，保证工具提示词不受影响。
 std::string applyRulesToText(const std::vector<const PromptRule*>& rules, const std::string& text) {
     std::string out = text;
@@ -334,14 +338,19 @@ std::string applyRulesToText(const std::vector<const PromptRule*>& rules, const 
     return out;
 }
 
-bool applyPromptRules(const Config& cfg, const std::string& model, json::Value& body) {
-    if (cfg.promptRules.empty()) return false;
-    std::vector<const PromptRule*> rules;
-    for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
-        const PromptRule& r = cfg.promptRules[i];
-        if (r.model == "*" || r.model == model) rules.push_back(&r);
+const PromptConfig* findPromptConfig(const Config& cfg, const std::string& id) {
+    if (id.empty()) return nullptr;
+    for (std::size_t i = 0; i < cfg.promptConfigs.size(); ++i) {
+        if (cfg.promptConfigs[i].id == id) return &cfg.promptConfigs[i];
     }
-    if (rules.empty()) return false;
+    return nullptr;
+}
+
+bool applyPromptRules(const Config& cfg, const std::string& promptId, json::Value& body) {
+    const PromptConfig* pc = findPromptConfig(cfg, promptId);
+    if (!pc || pc->rules.empty()) return false;
+    std::vector<const PromptRule*> rules;
+    for (std::size_t i = 0; i < pc->rules.size(); ++i) rules.push_back(&pc->rules[i]);
     if (!body.has("messages")) return false;
     json::Value& msgs = body["messages"];
     if (!msgs.isArray()) return false;
@@ -479,27 +488,32 @@ void handleV1(SOCKET s, Store& store, const HttpRequest& req) {
     bool deferFirst = (failLimit == 0);
     bool retried = false;
 
-    // 提示词替换：只在命中该模型的规则时改写请求体，否则原样转发原始字节
-    bool promptPatched = applyPromptRules(cfg, requested, body);
-    if (promptPatched) {
-        static std::mutex logMu;
-        static std::set<std::string> logged;
-        bool firstTime = false;
-        {
-            std::lock_guard<std::mutex> lock(logMu);
-            firstTime = logged.insert(requested).second;
-        }
-        if (firstTime) logLine("提示词替换已生效：" + requested + "（只改 system 消息，工具定义与 tool 消息原样转发）");
-    }
+    // 提示词只对该绑定选中的配置生效，且每次切换上游都按新绑定重新套用
+    json::Value baseBody = body;
 
     for (;;) {
-        std::string forwardBody = req.body;
+        body = baseBody;
+        const PromptConfig* pc = route.gm ? findPromptConfig(cfg, route.gm->promptId) : nullptr;
+        bool promptPatched = applyPromptRules(cfg, route.gm ? route.gm->promptId : std::string(), body);
+        if (promptPatched) {
+            static std::mutex logMu;
+            static std::set<std::string> logged;
+            bool firstTime = false;
+            {
+                std::lock_guard<std::mutex> lock(logMu);
+                firstTime = logged.insert(requested + "|" + pc->id).second;
+            }
+            if (firstTime) {
+                logLine("提示词配置「" + pc->name + "」已生效：" + requested +
+                        "（只改 system 消息，工具定义与 tool 消息原样转发）");
+            }
+        }
         bool needDump = promptPatched;
         if (requested != route.model) {
             body.set("model", json::Value::str(route.model));
             needDump = true;
         }
-        if (needDump) forwardBody = body.dump(0);
+        std::string forwardBody = needDump ? body.dump(0) : req.body;
         std::string via = route.group->name + "/" + route.up->name;
         std::string statModel = route.group->prefix + route.exposed;
 
@@ -830,6 +844,7 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
                 mj.set("upstreamId", json::Value::str(gm.upstreamId));
                 mj.set("model", json::Value::str(gm.model));
                 mj.set("name", json::Value::str(gm.name));
+                mj.set("promptId", json::Value::str(gm.promptId));
                 ms.push(mj);
             }
             gj.set("models", ms);
@@ -864,16 +879,23 @@ void handleApi(SOCKET s, Store& store, const HttpRequest& req) {
             users.push(uj);
         }
         root.set("users", users);
-        json::Value prj = json::Value::array();
-        for (std::size_t i = 0; i < cfg.promptRules.size(); ++i) {
-            const PromptRule& rule = cfg.promptRules[i];
-            json::Value r = json::Value::object();
-            r.set("model", json::Value::str(rule.model));
-            r.set("find", json::Value::str(rule.find));
-            r.set("replace", json::Value::str(rule.replace));
-            prj.push(r);
+        json::Value pcs = json::Value::array();
+        for (std::size_t i = 0; i < cfg.promptConfigs.size(); ++i) {
+            const PromptConfig& pc = cfg.promptConfigs[i];
+            json::Value pj = json::Value::object();
+            pj.set("id", json::Value::str(pc.id));
+            pj.set("name", json::Value::str(pc.name));
+            json::Value rs = json::Value::array();
+            for (std::size_t j = 0; j < pc.rules.size(); ++j) {
+                json::Value r = json::Value::object();
+                r.set("find", json::Value::str(pc.rules[j].find));
+                r.set("replace", json::Value::str(pc.rules[j].replace));
+                rs.push(r);
+            }
+            pj.set("rules", rs);
+            pcs.push(pj);
         }
-        root.set("promptRules", prj);
+        root.set("promptConfigs", pcs);
         root.set("usage", store.stats(queryInt(req.query, "days", 14),
                                       queryInt(req.query, "offset", 0)));
         sendResponse(s, 200, "application/json; charset=utf-8", root.dump(2));

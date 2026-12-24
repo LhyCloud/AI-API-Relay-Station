@@ -47,7 +47,7 @@ bool Store::apply(const json::Value& in, std::string& err) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         next.settings = cfg_.settings;
-        next.promptRules = cfg_.promptRules;   // 老面板不提交该字段时保持原样
+        next.promptConfigs = cfg_.promptConfigs;   // 老面板不提交该字段时保持原样
     }
     const json::Value& st = in.get("settings");
     if (st.isObject()) {
@@ -175,6 +175,7 @@ bool Store::apply(const json::Value& in, std::string& err) {
         }
         // 选中的上游模型 + 对外名称
         std::set<std::string> modelKeys;
+        std::set<std::string> nameKeys;
         const json::Value& ms = gj.get("models");
         for (std::size_t k = 0; k < ms.size(); ++k) {
             const json::Value& mo = ms.at(k);
@@ -183,6 +184,7 @@ bool Store::apply(const json::Value& in, std::string& err) {
             gm.upstreamId = util::trim(mo.get("upstreamId").asString());
             gm.model = util::trim(mo.get("model").asString());
             gm.name = util::trim(mo.get("name").asString());
+            gm.promptId = util::trim(mo.get("promptId").asString());
             if (gm.upstreamId.empty() || gm.model.empty()) continue;
             if (!upstreamIds.count(gm.upstreamId)) continue;
             if (!gups.count(gm.upstreamId)) {
@@ -194,7 +196,17 @@ bool Store::apply(const json::Value& in, std::string& err) {
                 err = "分组「" + g.name + "」中模型「" + gm.model + "」的对外名称过长";
                 return false;
             }
-            std::string key = gm.upstreamId + "\n" + gm.model;
+            // 同一上游同一模型可重复出现（不同对外名称 / 不同提示词配置各一条绑定），
+            // 但对外名称必须不同，否则请求无法区分用哪一条绑定
+            std::string nkey = gm.upstreamId + "\n" + gm.model + "\n" + gm.name;
+            if (!nameKeys.insert(nkey).second) {
+                std::string exposed = gm.name.empty() ? gm.model : gm.name;
+                err = "分组「" + g.name + "」中模型「" + gm.model + "」的对外名称「" + exposed +
+                      "」重复，同上游同模型的副本请设置不同的对外名称";
+                return false;
+            }
+            // 同一上游同一模型可重复出现：名称或提示词配置不同即视为不同绑定
+            std::string key = gm.upstreamId + "\n" + gm.model + "\n" + gm.name + "\n" + gm.promptId;
             if (!modelKeys.insert(key).second) continue;
             g.models.push_back(gm);
         }
@@ -239,43 +251,72 @@ bool Store::apply(const json::Value& in, std::string& err) {
         next.users.push_back(u);
     }
 
-    // 提示词替换规则（顶层 promptRules 数组）：按模型配置 system 消息的查找/替换
-    if (in.has("promptRules")) {
-        const json::Value& pr = in.get("promptRules");
-        if (!pr.isArray()) {
-            err = "提示词替换规则格式错误（应为数组）";
+    // 提示词配置（顶层 promptConfigs 数组）：在「提示词配置」页新建，模型绑定时直接选择
+    if (in.has("promptConfigs")) {
+        const json::Value& pcs = in.get("promptConfigs");
+        if (!pcs.isArray()) {
+            err = "提示词配置格式错误（应为数组）";
             return false;
         }
-        if (pr.size() > 200) {
-            err = "提示词替换规则最多 200 条";
+        if (pcs.size() > 100) {
+            err = "提示词配置最多 100 个";
             return false;
         }
-        next.promptRules.clear();
-        for (std::size_t i = 0; i < pr.size(); ++i) {
-            const json::Value& r = pr.at(i);
-            if (!r.isObject()) {
-                err = "第 " + std::to_string((long long)i + 1) + " 条提示词替换规则格式错误";
+        next.promptConfigs.clear();
+        std::set<std::string> pcIds;
+        for (std::size_t i = 0; i < pcs.size(); ++i) {
+            const json::Value& pj = pcs.at(i);
+            if (!pj.isObject()) {
+                err = "第 " + std::to_string((long long)i + 1) + " 个提示词配置格式错误";
                 return false;
             }
-            PromptRule rule;
-            rule.model = util::trim(r.get("model").asString());
-            rule.find = r.get("find").asString();
-            rule.replace = r.get("replace").asString();
-            const std::string tag = "第 " + std::to_string((long long)i + 1) + " 条提示词替换规则";
-            if (rule.model.empty()) {
-                err = tag + "缺少模型名（填 * 表示全部模型）";
+            PromptConfig pc;
+            pc.name = util::trim(pj.get("name").asString());
+            if (pc.name.empty()) {
+                err = "第 " + std::to_string((long long)i + 1) + " 个提示词配置缺少名称";
                 return false;
             }
-            if (rule.model.size() > 200) {
-                err = tag + "的模型名过长";
+            if (pc.name.size() > 200) {
+                err = "提示词配置「" + pc.name + "」的名称过长";
                 return false;
             }
-            if (rule.find.empty() && rule.replace.empty()) continue;   // 空规则忽略
-            if (rule.find.size() > 65536 || rule.replace.size() > 65536) {
-                err = tag + "的内容过长（单条最多 64 KB）";
+            pc.id = util::trim(pj.get("id").asString());
+            if (pc.id.empty() || pcIds.count(pc.id)) pc.id = uniqueId(pcIds, "p");
+            else pcIds.insert(pc.id);
+            const json::Value& rs = pj.get("rules");
+            if (rs.size() > 200) {
+                err = "提示词配置「" + pc.name + "」的规则最多 200 条";
                 return false;
             }
-            next.promptRules.push_back(rule);
+            for (std::size_t j = 0; j < rs.size(); ++j) {
+                const json::Value& rj = rs.at(j);
+                if (!rj.isObject()) {
+                    err = "提示词配置「" + pc.name + "」第 " + std::to_string((long long)j + 1) + " 条规则格式错误";
+                    return false;
+                }
+                PromptRule rule;
+                rule.find = rj.get("find").asString();
+                rule.replace = rj.get("replace").asString();
+                if (rule.find.empty() && rule.replace.empty()) continue;   // 空规则忽略
+                if (rule.find.size() > 65536 || rule.replace.size() > 65536) {
+                    err = "提示词配置「" + pc.name + "」第 " + std::to_string((long long)j + 1) +
+                          " 条规则内容过长（单条最多 64 KB）";
+                    return false;
+                }
+                pc.rules.push_back(rule);
+            }
+            next.promptConfigs.push_back(pc);
+        }
+    }
+    // 模型绑定的提示词配置必须存在，失效引用自动清空
+    {
+        std::set<std::string> pcIds;
+        for (std::size_t i = 0; i < next.promptConfigs.size(); ++i) pcIds.insert(next.promptConfigs[i].id);
+        for (std::size_t i = 0; i < next.groups.size(); ++i) {
+            for (std::size_t j = 0; j < next.groups[i].models.size(); ++j) {
+                std::string& pid = next.groups[i].models[j].promptId;
+                if (!pid.empty() && !pcIds.count(pid)) pid.clear();
+            }
         }
     }
 

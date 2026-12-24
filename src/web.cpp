@@ -295,6 +295,9 @@ tbody tr:hover{background:var(--panel2)}
 .form-row{margin-bottom:14px}
 .form-row>label{display:block;font-weight:600;font-size:12px;margin-bottom:5px}
 .hint{font-size:12px;color:var(--muted);margin-top:4px}
+.pclamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+ white-space:pre-wrap;word-break:break-word;cursor:zoom-in}
+.pclamp.open{display:block;-webkit-line-clamp:unset;overflow:visible;cursor:zoom-out}
 input[type=text],input[type=password],input[type=number],textarea,select{
  width:100%;padding:5px 10px;font-size:14px;line-height:20px;color:var(--text);background:var(--panel);
  border:1px solid var(--border);border-radius:6px;font-family:inherit;outline:none}
@@ -322,8 +325,8 @@ textarea{resize:vertical;min-height:64px;font-family:ui-monospace,Consolas,monos
 .mrow label .mono{display:inline-block;max-width:calc(100% - 20px);overflow:hidden;
  text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .mrow input.alias{flex:1;margin:0;padding:2px 6px;font-size:12px;min-width:80px}
-.mrow .pr-toggle{flex:0 0 auto;white-space:nowrap}
-.mrow .pr-toggle.on{border-color:var(--accent);color:var(--accent)}
+.mrow select.pr-pick{flex:0 0 124px;width:124px;margin:0;padding:2px 6px;font-size:12px}
+.mrow .btn.sm{flex:0 0 auto;white-space:nowrap}
 
 .keyline{display:flex;align-items:center;gap:6px}
 .keyline code{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:1px 6px;color:var(--text)}
@@ -340,12 +343,12 @@ textarea{resize:vertical;min-height:64px;font-family:ui-monospace,Consolas,monos
 .modal .mb{padding:16px;max-height:64vh;overflow-y:auto}
 .modal .mf{padding:12px 16px;border-top:1px solid var(--border);display:flex;gap:8px;justify-content:flex-end;
  background:var(--panel2);border-radius:0 0 6px 6px}
-.x{border:none;background:none;font-size:18px;line-height:1;color:var(--muted);cursor:pointer;padding:2px 4px}
+)HTML";
+static const char* kAdminHtml2 = R"HTML(.x{border:none;background:none;font-size:18px;line-height:1;color:var(--muted);cursor:pointer;padding:2px 4px}
 
 .login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
 .login .box{width:100%;max-width:340px}
-)HTML";
-static const char* kAdminHtml2 = R"HTML(.login .logo{display:flex;align-items:center;justify-content:center;gap:8px;font-size:20px;font-weight:600;margin-bottom:20px}
+.login .logo{display:flex;align-items:center;justify-content:center;gap:8px;font-size:20px;font-weight:600;margin-bottom:20px}
 .login .logo .mark{width:28px;height:28px;border-radius:6px;background:var(--text);color:var(--on-solid);display:flex;
  align-items:center;justify-content:center;font-size:14px;font-weight:700}
 .err{color:var(--red);font-size:12px;margin-top:8px;min-height:16px}
@@ -560,7 +563,7 @@ function loadAll(){
 
 /* ---------------- shell ---------------- */
 
-var TABS=[['overview','概览'],['groups','模型分组'],['upstreams','模型上游'],['users','用户'],['stats','统计'],['security','安全'],['settings','设置']];
+var TABS=[['overview','概览'],['groups','模型分组'],['upstreams','模型上游'],['prompts','提示词配置'],['users','用户'],['stats','统计'],['security','安全'],['settings','设置']];
 var SEC=null, SEC_LOADING=false;
 
 function ensureSecurity(){
@@ -629,6 +632,7 @@ function render(){
   if(TAB==='overview') body=viewOverview();
   else if(TAB==='groups') body=viewGroups();
   else if(TAB==='upstreams') body=viewUpstreams();
+  else if(TAB==='prompts') body=viewPrompts();
   else if(TAB==='users') body=viewUsers();
   else if(TAB==='stats') body=viewStats();
   else if(TAB==='security'){ ensureSecurity(); body=SEC?viewSecurity():'<div class="card"><div class="empty">载入中…</div></div>'; }
@@ -682,11 +686,11 @@ function viewOverview(){
   }
 
   var logHtml='';
-  if(!LOGS.length) logHtml='<div class="empty">暂无请求记录</div>';
+)HTML";
+static const char* kAdminJs2 = R"HTML(  if(!LOGS.length) logHtml='<div class="empty">暂无请求记录</div>';
   else{
     logHtml='<div class="logbox">';
-)HTML";
-static const char* kAdminJs2 = R"HTML(    var start=Math.max(0,LOGS.length-60);
+    var start=Math.max(0,LOGS.length-60);
     for(var q=start;q<LOGS.length;q++){
       var line=LOGS[q];
       var idx=line.indexOf('] ');
@@ -746,12 +750,30 @@ function upStatus(u){
   if(u.fails>0) return '<span class="label gray">异常 '+(u.fails||0)+'/'+lim+'</span>';
   return '<span class="label green">正常</span>';
 }
+function pcById(id){
+  if(!id) return null;
+  var ps=CFG.promptConfigs||[];
+  for(var i=0;i<ps.length;i++) if(ps[i].id===id) return ps[i];
+  return null;
+}
+function pcRuleCount(pc){
+  var n=0, rs=(pc&&pc.rules)||[];
+  for(var i=0;i<rs.length;i++){ if(rs[i]&&(rs[i].find||rs[i].replace)) n++; }
+  return n;
+}
+function promptOptions(selected){
+  var ps=CFG.promptConfigs||[], out='<option value="">无提示词</option>';
+  for(var i=0;i<ps.length;i++){
+    out+='<option value="'+esc(ps[i].id)+'"'+(selected===ps[i].id?' selected':'')+'>'+esc(ps[i].name)+'</option>';
+  }
+  return out;
+}
 
 function viewGroups(){
   var gs=CFG.groups||[];
   var lim=CFG.failLimit||3;
   var html='<div class="pagehead"><div><h2>模型分组</h2>'+
-    '<div class="sub">分组引用「模型上游」，勾选上游模型并设置对外名称与提示词替换；对外模型名 = 前缀 + 对外名称。'+
+    '<div class="sub">分组引用「模型上游」，勾选上游模型并设置对外名称与提示词配置；同一上游模型可加多个副本，分别设置不同名称或提示词配置。对外模型名 = 前缀 + 对外名称。'+
     '上游连续异常 '+lim+' 次后自动切到组内下一个提供该对外名称的上游，次日 0 点（北京时间）重置</div></div>'+
     '<div class="sp"></div>'+
     '<button class="btn" onclick="resetApiFails(this)">重置异常计数</button>'+
@@ -776,11 +798,14 @@ function viewGroups(){
         var gm=ms[k], u=upById(gm.upstreamId);
         if(!u) continue;
         var ex=normPrefix(g)+exposedOf(gm);
-        var rules=0, all=CFG.promptRules||[];
-        for(var q=0;q<all.length;q++) if(all[q]&&all[q].model===ex) rules++;
+        var pc=pcById(gm.promptId);
+        var cnt=pcRuleCount(pc);
+        var pcell=pc
+          ? '<span class="label gray">'+esc(pc.name)+'</span>'+(cnt?' <span class="hint" style="margin:0">'+cnt+' 条规则</span>':'')
+          : (gm.promptId?'<span class="label red">配置已删除</span>':'<span class="hint">—</span>');
         body+='<tr><td><code>'+esc(ex)+'</code></td><td>'+esc(u.name||'-')+'</td>'+
           '<td><code>'+esc(gm.model)+'</code></td>'+
-          '<td>'+(rules?'<span class="label gray">'+rules+' 条规则</span>':'<span class="hint">—</span>')+'</td></tr>';
+          '<td>'+pcell+'</td></tr>';
       }
       if(!ms.length) body+='<tr><td colspan="4"><div class="empty" style="padding:12px">尚未勾选模型</div></td></tr>';
       body+='</tbody></table>';
@@ -801,11 +826,47 @@ function viewGroups(){
   return html;
 }
 
+function toggleClamp(el){ if(el) el.classList.toggle('open'); }
+
+function viewPrompts(){
+  var ps=CFG.promptConfigs||[];
+  var html='<div class="pagehead"><div><h2>提示词配置</h2>'+
+    '<div class="sub">新建多套 system 提示词替换配置，在「模型分组」里给每个模型绑定直接选择；'+
+    '只改写 system 消息文本，tools 工具定义、tool 消息与其它角色原样转发。</div></div>'+
+    '<div class="sp"></div>'+
+    '<button class="btn primary" onclick="editPrompt(null)">新建配置</button></div>';
+  if(!ps.length){
+    html+='<div class="card"><div class="empty">还没有提示词配置。新建配置，然后在「模型分组」里给模型选择它。</div></div>';
+    return html;
+  }
+  for(var i=0;i<ps.length;i++){
+    var pc=ps[i], rs=pc.rules||[];
+    var body='';
+    if(!rs.length){
+      body='<div class="empty" style="padding:12px">该配置还没有规则（不会改写提示词）</div>';
+    }else{
+      body='<table><thead><tr><th style="width:45%">查找</th><th>替换为</th></tr></thead><tbody>';
+      for(var j=0;j<rs.length;j++){
+        var f=rs[j].find||'', r=rs[j].replace||'';
+        body+='<tr><td>'+(f?'<code class="pclamp" title="'+esc(f)+'" onclick="toggleClamp(this)">'+esc(f)+'</code>':'<span class="hint">（整段替换 system 消息）</span>')+'</td>'+
+          '<td>'+(r?'<code class="pclamp" title="'+esc(r)+'" onclick="toggleClamp(this)">'+esc(r)+'</code>':'<span class="hint">'+(f?'（删除）':'（清空）')+'</span>')+'</td></tr>';
+      }
+      body+='</tbody></table>';
+    }
+    html+='<div class="card"><div class="card-h"><span>'+esc(pc.name)+'</span>'+
+      '<span class="label gray">'+pcRuleCount(pc)+' 条规则</span><div class="sp"></div>'+
+      '<button class="btn sm" onclick="editPrompt('+i+')">编辑</button>'+
+      '<button class="btn sm danger" onclick="delPromptConfig('+i+')">删除</button>'+
+      '</div><div class="card-b tight">'+body+'</div></div>';
+  }
+  return html;
+}
+
 function viewUpstreams(){
   var us=CFG.upstreams||[];
   var html='<div class="pagehead"><div><h2>模型上游</h2>'+
     '<div class="sub">维护上游 OpenAI 兼容接口与模型池（基础地址、APIKey、每日限额、可选模型）。'+
-    '对外模型的勾选、对外名称与提示词替换在「模型分组」中设置。</div></div>'+
+    '对外模型的勾选、对外名称与提示词配置在「模型分组」中设置，提示词配置在「提示词配置」页新建。</div></div>'+
     '<div class="sp"></div>'+
     '<button class="btn" onclick="resetApiFails(this)">重置异常计数</button>'+
     '<button class="btn primary" onclick="editUpstream(null)">新建上游</button></div>';
@@ -877,7 +938,8 @@ function viewUsers(){
   }
   html+='<div class="card"><div class="card-b tight"><table><thead><tr>'+
     '<th>用户</th><th>APIKey</th><th>可用分组</th><th class="num">总额度</th><th class="num">每日</th>'+
-    '<th class="num">今日已用</th><th class="num">累计已用</th><th>状态</th>'+
+)HTML";
+static const char* kAdminJs3 = R"HTML(    '<th class="num">今日已用</th><th class="num">累计已用</th><th>状态</th>'+
     '<th style="width:130px"></th></tr></thead><tbody>';
   for(var i=0;i<us.length;i++){
     var u=us[i];
@@ -933,8 +995,7 @@ function findUsage(id){
   return {today:0,week:0,total:0,requests:0,share:0,models:[]};
 }
 
-)HTML";
-static const char* kAdminJs3 = R"HTML(// 直接写入剪贴板：https/localhost 用 Clipboard API，HTTP 面板用隐藏 textarea 兼容方案，
+// 直接写入剪贴板：https/localhost 用 Clipboard API，HTTP 面板用隐藏 textarea 兼容方案，
 // 两条路都失败才提示手动选中，绝不弹窗打断操作
 function copyText(t){
   var done=function(){ toast('已复制'); };
@@ -1130,7 +1191,8 @@ function refreshAll(btn){
 
 /* ---------------- security ---------------- */
 
-function ipTag(list, action){
+)HTML";
+static const char* kAdminJs4 = R"HTML(function ipTag(list, action){
   if(!list||!list.length) return '<span class="hint">（空）</span>';
   return list.map(function(ip){
     return '<span class="label gray" style="margin:0 6px 6px 0;display:inline-flex;align-items:center;gap:6px">'+
@@ -1174,8 +1236,7 @@ function viewSecurity(){
      '<table><thead><tr><th>IP</th><th class="num">密码错误次数</th><th class="num">下次可尝试</th>'+
      '<th>标记</th><th style="width:170px"></th></tr></thead><tbody>'+rows+'</tbody></table></div></div>'+
    '<div class="row2">'+
-)HTML";
-static const char* kAdminJs4 = R"HTML(     '<div class="card"><div class="card-h">IP 白名单</div><div class="card-b">'+
+     '<div class="card"><div class="card-h">IP 白名单</div><div class="card-b">'+
        '<div style="margin-bottom:10px">'+ipTag(s.whitelist,'whitelist-remove')+'</div>'+
        '<div class="keyline"><input type="text" id="sec_wl" placeholder="例如 10.10.18.0/24">'+
        '<button class="btn sm" id="sec_wl_add">添加</button></div>'+
@@ -1367,7 +1428,9 @@ function renderModal(){
   var html='';
   if(m.type==='group') html=groupForm(m.data);
   else if(m.type==='upstream') html=upstreamForm(m.data);
-  else if(m.type==='user') html=userForm(m.data);
+  else if(m.type==='prompt') html=promptForm(m.data);
+)HTML";
+static const char* kAdminJs5 = R"HTML(  else if(m.type==='user') html=userForm(m.data);
   box.innerHTML='<div class="modal">'+html+'</div>';
   document.body.appendChild(box);
   /* scrollTop 只在元素已挂到文档后才生效，必须在 appendChild 之后恢复 */
@@ -1401,7 +1464,6 @@ function upOptions(selected){
 }
 
 function groupForm(g){
-  prInitGroup(g);
   if(!g.upstreamIds) g.upstreamIds=[];
   if(!g.models) g.models=[];
   var ups='';
@@ -1433,8 +1495,7 @@ function groupForm(g){
   }
   if(!anyModels) boxes='<div class="empty" style="padding:8px">请先添加上游。</div>';
 
-)HTML";
-static const char* kAdminJs5 = R"HTML(  return '<div class="mh"><span>'+(g.id?'编辑分组':'新建分组')+'</span><div class="sp"></div>'+
+  return '<div class="mh"><span>'+(g.id?'编辑分组':'新建分组')+'</span><div class="sp"></div>'+
     '<button class="x" onclick="closeModal()">×</button></div>'+
     '<div class="mb">'+
       '<div class="row2">'+
@@ -1449,7 +1510,7 @@ static const char* kAdminJs5 = R"HTML(  return '<div class="mh"><span>'+(g.id?'�
       ups+addRow+
       '<div style="display:flex;align-items:center;gap:8px;margin:16px 0 8px">'+
         '<div style="font-weight:600;font-size:12px">对外模型</div>'+
-        '<span class="hint" style="margin:0">勾选上游模型后可设置对外名称与提示词替换（只改 system，不动 tools 工具定义）</span></div>'+
+        '<span class="hint" style="margin:0">勾选上游模型后可设置对外名称与提示词配置；同一上游模型可点「＋副本」添加多条绑定，分别设置不同名称或提示词配置</span></div>'+
       boxes+
     '</div>'+
     '<div class="mf"><button class="btn" onclick="closeModal()">取消</button>'+
@@ -1471,28 +1532,49 @@ function groupModel(g, upId, name){
   }
   return null;
 }
+function groupBindingIndexes(g, upId, name){
+  var out=[], ms=(g&&g.models)||[];
+  for(var i=0;i<ms.length;i++){
+    if(ms[i].upstreamId===upId && ms[i].model===name) out.push(i);
+  }
+  return out;
+}
 function groupUpBox(g, u, k){
   var names=groupPool(u, g);
-  var sel=0, ms=g.models||[];
-  for(var z=0;z<ms.length;z++) if(ms[z].upstreamId===u.id) sel++;
+  var ms=g.models||[];
+  var selSet={}, sel=0;
+  for(var z=0;z<ms.length;z++){
+    if(ms[z].upstreamId===u.id && !selSet[ms[z].model]){ selSet[ms[z].model]=true; sel++; }
+  }
   var rows='';
   for(var m=0;m<names.length;m++){
-    var n=names[m], gm=groupModel(g,u.id,n), checked=!!gm;
-    var bkey=u.id+'|'+n;
-    var cnt=checked?prRuleCount(prDraftFor(g,u.id,n)):0;
-    var open=prOpenRef(g,bkey)>=0;
-    rows+='<div class="mrow-wrap" data-row="'+esc(n)+'"><div class="mrow">'+
-      '<label class="check"><input type="checkbox" data-gm="1" data-gk="'+k+'" data-name="'+esc(n)+'"'+
-      (checked?' checked':'')+'> <span class="mono" title="'+esc(n)+'">'+esc(n)+'</span></label>';
-    if(checked){
-      rows+='<input type="text" class="alias" data-gk="'+k+'" data-name="'+esc(n)+'" value="'+esc(gm.name||'')+
-        '" placeholder="对外名称（可选）">'+
-        '<button class="btn sm pr-toggle'+(cnt?' on':'')+'" data-bkey="'+esc(bkey)+'" title="给该模型设置提示词替换">'+
-        '提示词'+(cnt?' ('+cnt+')':'')+'</button>';
+    var n=names[m], idxs=groupBindingIndexes(g,u.id,n);
+    rows+='<div class="mrow-wrap" data-row="'+esc(n)+'">';
+    if(!idxs.length){
+      rows+='<div class="mrow">'+
+        '<label class="check"><input type="checkbox" data-gm="1" data-gk="'+k+'" data-name="'+esc(n)+'"> <span class="mono" title="'+esc(n)+'">'+esc(n)+'</span></label>'+
+        '<span class="hint" style="margin:0;flex:1">未选中</span></div>';
     }else{
-      rows+='<span class="hint" style="margin:0;flex:1">未选中</span>';
+      for(var b=0;b<idxs.length;b++){
+        var mi=idxs[b], gm=ms[mi];
+        rows+='<div class="mrow">';
+        if(b===0){
+          rows+='<label class="check"><input type="checkbox" data-gm="1" data-gk="'+k+'" data-name="'+esc(n)+'" checked> <span class="mono" title="'+esc(n)+'">'+esc(n)+'</span></label>';
+        }else{
+          rows+='<label class="check" style="visibility:hidden"><span class="mono">'+esc(n)+'</span></label>';
+        }
+        rows+='<input type="text" class="alias" data-mi="'+mi+'" value="'+esc(gm.name||'')+
+          '" placeholder="对外名称（可选）">'+
+          '<select class="pr-pick" data-mi="'+mi+'" title="提示词配置">'+promptOptions(gm.promptId)+'</select>';
+        if(b===0){
+          rows+='<button class="btn sm" title="同上游同模型再加一条绑定（可设置不同名称或提示词配置）" onclick="addGroupModelCopy('+k+','+m+')">＋副本</button>';
+        }else{
+          rows+='<button class="btn sm danger" onclick="removeGroupModel('+mi+')">移除</button>';
+        }
+        rows+='</div>';
+      }
     }
-    rows+='</div>'+(open?prEditorHtml(g,bkey):'')+'</div>';
+    rows+='</div>';
   }
   if(!rows) rows='<div class="empty" style="padding:8px">该上游模型池为空：请到「模型上游」页点击「获取模型列表」或手动添加模型</div>';
   return '<div class="apibox">'+
@@ -1508,146 +1590,112 @@ function groupUpBox(g, u, k){
     '</div>'+
   '</div>';
 }
+function addGroupModelCopy(k, m){
+  var g=MODAL&&MODAL.data;
+  if(!g) return;
+  var upId=(g.upstreamIds||[])[k];
+  var u=upById(upId);
+  if(!u) return;
+  var names=groupPool(u, g);
+  var n=names[m];
+  if(!n) return;
+  var last=-1, ms=g.models||[];
+  for(var i=0;i<ms.length;i++) if(ms[i].upstreamId===upId && ms[i].model===n) last=i;
+  var copy={upstreamId:upId, model:n, name:'', promptId:''};
+  if(last>=0) ms.splice(last+1,0,copy); else ms.push(copy);
+  renderModal();
+}
+function removeGroupModel(mi){
+  var g=MODAL&&MODAL.data;
+  if(!g||!g.models||mi<0||mi>=g.models.length) return;
+  g.models.splice(mi,1);
+  renderModal();
+}
 
-/* ---- 按模型的提示词替换（规则存于 CFG.promptRules，按对外模型名匹配） ---- */
+/* ---- 提示词配置页与弹框 ---- */
 function normPrefix(g){
   var p=String((g&&g.prefix)||'').trim();
   if(!p) p=String((g&&g.name)||'').trim()+'/';
   if(p.charAt(p.length-1)!=='/') p+='/';
   return p;
 }
-function rowKey(g, gm){ return normPrefix(g)+exposedOf(gm); }
-function bkeyOf(upId, model){ return upId+'|'+model; }
-function rulesFor(modelKey){
-  var out=[], cf=CFG.promptRules||[];
-  for(var q=0;q<cf.length;q++) if(cf[q]&&cf[q].model===modelKey) out.push({find:cf[q].find||'',replace:cf[q].replace||''});
-  return out;
-}
-/* 规则草稿挂在分组对象的不可枚举属性上（clone/提交不会序列化）：
-   _prDraft[bkey]=[{find,replace}]  bkey=上游ID|上游模型名
-   _prOld[bkey]=打开弹框时该绑定的对外模型名（保存时据此移除旧规则）
-   _prOpen=[bkey...]  当前展开编辑器的行 */
-function prInitGroup(g){
-  if(!g||typeof g!=='object') return;
-  if(Object.prototype.hasOwnProperty.call(g,'_prDraft')) return;
-  var draft={}, old={}, open=[];
-  var ms=(g.models||[]);
-  for(var i=0;i<ms.length;i++){
-    var gm=ms[i], bk=bkeyOf(gm.upstreamId, gm.model);
-    if(Object.prototype.hasOwnProperty.call(draft,bk)) continue;
-    old[bk]=rowKey(g, gm);
-    draft[bk]=rulesFor(old[bk]);
-  }
-  Object.defineProperty(g,'_prDraft',{value:draft,writable:true,enumerable:false,configurable:true});
-  Object.defineProperty(g,'_prOld',{value:old,writable:true,enumerable:false,configurable:true});
-  Object.defineProperty(g,'_prOpen',{value:open,writable:true,enumerable:false,configurable:true});
-}
-function prDraftFor(g, upId, model){
-  prInitGroup(g);
-  var d=g._prDraft||{}, bk=bkeyOf(upId,model);
-  if(!Object.prototype.hasOwnProperty.call(d,bk)){
-    var gm=groupModel(g,upId,model);
-    var ek=gm?rowKey(g,gm):'';
-    d[bk]=ek?rulesFor(ek):[];
-    if(ek) g._prOld[bk]=ek;
-  }
-  return d[bk];
-}
-function prOpenRef(g,bk){
-  var o=(g&&g._prOpen)||[];
-  for(var i=0;i<o.length;i++) if(o[i]===bk) return i;
-  return -1;
-}
-function prToggle(bk){
-  var g=MODAL&&MODAL.data;
-  if(!g) return;
-  prInitGroup(g);
-  var idx=prOpenRef(g,bk);
-  if(idx>=0) g._prOpen.splice(idx,1);
-  else g._prOpen.push(bk);
-  renderModal();
-  if(prOpenRef(g,bk)>=0){
-    var ed=document.querySelector('#overlay .pr-ed[data-bkey="'+bk.replace(/"/g,'\\"')+'"]');
-    if(ed&&ed.scrollIntoView) ed.scrollIntoView({block:'nearest'});
-  }
-}
-function prAddRule(bk){
-  var g=MODAL&&MODAL.data;
-  if(!g) return;
-  prInitGroup(g);
-  var d=g._prDraft;
-  if(!Object.prototype.hasOwnProperty.call(d,bk)) d[bk]=[];
-  d[bk].push({find:'',replace:''});
-  if(prOpenRef(g,bk)<0) g._prOpen.push(bk);
+function editPrompt(i){
+  var pc;
+  if(i===null||i===undefined) pc={id:'',name:'',rules:[]};
+  else { pc=clone(CFG.promptConfigs[i]); if(!pc.rules) pc.rules=[]; }
+  MODAL={type:'prompt',index:i,data:pc};
   renderModal();
 }
-function prDelRule(bk,ri){
-  var g=MODAL&&MODAL.data;
-  if(!g) return;
-  prInitGroup(g);
-  var rs=g._prDraft[bk]||[];
-  if(ri>=0&&ri<rs.length) rs.splice(ri,1);
-  renderModal();
-}
-function prRuleCount(rs){
-  var n=0;
-  for(var i=0;i<rs.length;i++){ if(rs[i].find||rs[i].replace) n++; }
-  return n;
-}
-function prEditorHtml(g,bkey){
-  var p=bkey.indexOf('|'), upId=bkey.substring(0,p), model=bkey.substring(p+1);
-  var rs=prDraftFor(g,upId,model);
-  var gm=groupModel(g,upId,model);
-  var key=gm?rowKey(g,gm):(normPrefix(g)+model);
-  var rows='';
-  for(var k=0;k<rs.length;k++){
+function promptForm(pc){
+  var rows='', rs=pc.rules||[];
+  for(var i=0;i<rs.length;i++){
     rows+='<div class="pr-rule">'+
       '<div class="pr-col"><label>查找</label>'+
-        '<textarea class="pr-find-ed" data-bkey="'+esc(bkey)+'" data-ri="'+k+
-        '" rows="2" placeholder="要替换掉的文字（留空 = 整段替换 system 消息）">'+esc(rs[k].find)+'</textarea></div>'+
+        '<textarea class="pc-find-ed" data-ri="'+i+'" rows="2" placeholder="要替换掉的文字（留空 = 整段替换 system 消息）">'+esc(rs[i].find||'')+'</textarea></div>'+
       '<div class="pr-col"><label>替换为</label>'+
-        '<textarea class="pr-rep-ed" data-bkey="'+esc(bkey)+'" data-ri="'+k+
-        '" rows="2" placeholder="替换后的文字（查找非空时可留空表示删除）">'+esc(rs[k].replace)+'</textarea></div>'+
-      '<button class="btn sm danger pr-del" data-bkey="'+esc(bkey)+'" data-ri="'+k+'">删除</button>'+
-    '</div>';
+        '<textarea class="pc-rep-ed" data-ri="'+i+'" rows="2" placeholder="替换后的文字（查找非空时可留空表示删除）">'+esc(rs[i].replace||'')+'</textarea></div>'+
+      '<button class="btn sm danger" onclick="delPromptRule('+i+')">删除</button></div>';
   }
-  if(!rs.length) rows='<div class="hint" style="margin:4px 0">该模型还没有提示词替换规则。</div>';
-  return '<div class="pr-ed" data-bkey="'+esc(bkey)+'">'+
-    '<div class="hint">只对发给 <code>'+esc(key)+'</code> 的请求生效：只改写 system 消息文本，'+
-    '「tools」工具定义、tool 消息与其它角色原样转发。查找留空 = 整段替换；'+
-    '同一模型可配多条，按顺序依次生效，保存分组后立即生效。</div>'+
-    rows+
-    '<button class="btn sm pr-add" data-bkey="'+esc(bkey)+'">+ 添加规则</button>'+
-  '</div>';
+  if(!rows) rows='<div class="hint" style="margin:8px 0">还没有规则，点击下方按钮添加。没有规则时不会改写请求。</div>';
+  return '<div class="mh"><span>'+(pc.id?'编辑提示词配置':'新建提示词配置')+'</span><div class="sp"></div>'+
+    '<button class="x" onclick="closeModal()">×</button></div>'+
+    '<div class="mb">'+
+      '<div class="form-row"><label>配置名称</label><input type="text" id="pc_name" value="'+esc(pc.name)+
+        '" placeholder="例如 简短回答 / 官方风格"></div>'+
+      '<div class="hint" style="margin:4px 0 10px">只改写 system 消息文本，tools 工具定义与 tool 消息原样转发。'+
+        '同一条配置的多条规则按顺序依次生效；查找留空 = 整段替换，查找非空而替换为空 = 删除该片段。</div>'+
+      rows+
+      '<button class="btn sm" onclick="addPromptRule()">+ 添加规则</button>'+
+    '</div>'+
+    '<div class="mf"><button class="btn" onclick="closeModal()">取消</button>'+
+      '<button class="btn primary" onclick="savePromptConfig()">保存配置</button></div>';
 }
-/* 保存分组时合并规则：本分组打开时已有绑定的对外名（_prOld）与当前对外名对应旧规则移除，
-   写入草稿规则，其它模型（含 *）的规则原样保留。 */
-function collectGroupPromptRules(g){
-  prInitGroup(g);
-  var d=g._prDraft||{}, old=g._prOld||{}, ms=g.models||[];
-  var oldset={}, curset={};
-  for(var ok in old) if(Object.prototype.hasOwnProperty.call(old,ok)) oldset[old[ok]]=true;
-  for(var i=0;i<ms.length;i++) curset[rowKey(g,ms[i])]=true;
-  var all=CFG.promptRules||[], out=[];
-  for(var a=0;a<all.length;a++){
-    if(!all[a]) continue;
-    if(oldset[all[a].model]||curset[all[a].model]) continue;
-    out.push(clone(all[a]));
+function addPromptRule(){
+  var pc=MODAL&&MODAL.data;
+  if(!pc) return;
+  if(!pc.rules) pc.rules=[];
+  pc.rules.push({find:'',replace:''});
+  renderModal();
+}
+function delPromptRule(ri){
+  var pc=MODAL&&MODAL.data;
+  if(!pc||!pc.rules) return;
+  if(ri>=0&&ri<pc.rules.length) pc.rules.splice(ri,1);
+  renderModal();
+}
+function savePromptConfig(){
+  var pc=MODAL&&MODAL.data;
+  if(!pc) return;
+  pc.name=String(pc.name||'').trim();
+  if(!pc.name){ toast('请填写配置名称',true); return; }
+  var rs=[];
+  for(var i=0;i<(pc.rules||[]).length;i++){
+    var r=pc.rules[i];
+    if(!r) continue;
+    if(!r.find&&!r.replace) continue;
+    rs.push({find:String(r.find||''),replace:String(r.replace||'')});
   }
-  var seen={};
-  for(var j=0;j<ms.length;j++){
-    var gm=ms[j], bk=bkeyOf(gm.upstreamId,gm.model);
-    var rs=Object.prototype.hasOwnProperty.call(d,bk)?(d[bk]||[]):[];
-    var ek=rowKey(g,gm);
-    for(var r=0;r<rs.length;r++){
-      if(!rs[r].find&&!rs[r].replace) continue;
-      var sig=ek+'\u0000'+rs[r].find+'\u0000'+rs[r].replace;
-      if(seen[sig]) continue;
-      seen[sig]=true;
-      out.push({model:ek,find:rs[r].find||'',replace:rs[r].replace||''});
-    }
+  pc.rules=rs;
+  var payload=clone(CFG);
+  delete payload.usage;
+  payload.promptConfigs=payload.promptConfigs||[];
+  if(MODAL.index===null||MODAL.index===undefined) payload.promptConfigs.push(clone(pc));
+  else payload.promptConfigs[MODAL.index]=clone(pc);
+  sendConfig(payload,'提示词配置已保存');
+}
+function delPromptConfig(i){
+  var pc=(CFG.promptConfigs||[])[i];
+  if(!pc) return;
+  if(!confirm('删除提示词配置「'+pc.name+'」？使用它的模型绑定将变为不注入。')) return;
+  var payload=clone(CFG);
+  delete payload.usage;
+  payload.promptConfigs.splice(i,1);
+  var gs=payload.groups||[];
+  for(var gi=0;gi<gs.length;gi++){
+    var ms=gs[gi].models||[];
+    for(var mi=0;mi<ms.length;mi++) if(ms[mi].promptId===pc.id) ms[mi].promptId='';
   }
-  return out;
+  sendConfig(payload,'提示词配置已删除');
 }
 
 function addGroupUp(){
@@ -1658,7 +1706,8 @@ function addGroupUp(){
   g.upstreamIds=(g.upstreamIds||[]).concat([sel.value]);
   renderModal();
 }
-function removeGroupUp(k){
+)HTML";
+static const char* kAdminJs6 = R"HTML(function removeGroupUp(k){
   var g=MODAL&&MODAL.data;
   if(!g) return;
   var id=(g.upstreamIds||[])[k];
@@ -1708,8 +1757,7 @@ function upstreamForm(u){
           '<div class="hint">北京时间 0 点重置，超限自动切换组内下一个提供该模型的上游</div></div>'+
       '</div>'+
       '<div class="form-row"><label>基础地址</label><input type="text" id="up_baseUrl" value="'+esc(u.baseUrl)+'" placeholder="https://api.openai.com/v1"></div>'+
-)HTML";
-static const char* kAdminJs6 = R"HTML(      '<div class="form-row"><label>APIKey</label><input type="text" id="up_apiKey" value="'+esc(u.apiKey)+'" placeholder="sk-..."></div>'+
+      '<div class="form-row"><label>APIKey</label><input type="text" id="up_apiKey" value="'+esc(u.apiKey)+'" placeholder="sk-..."></div>'+
       '<div class="form-row"><label>模型池</label>'+
         '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">'+
           '<span class="hint" style="margin:0" id="up_mc">'+av.length+' 个模型</span><div style="flex:1"></div>'+
@@ -1883,10 +1931,17 @@ function bindModal(){
     var als=document.querySelectorAll('#overlay .alias');
     for(var ai=0;ai<als.length;ai++){
       als[ai].oninput=function(){
-        var k=parseInt(this.getAttribute('data-gk'),10);
-        var name=this.getAttribute('data-name');
-        var gm=groupModel(g,g.upstreamIds[k],name);
+        var mi=parseInt(this.getAttribute('data-mi'),10);
+        var gm=(g.models||[])[mi];
         if(gm) gm.name=this.value;
+      };
+    }
+    var pks=document.querySelectorAll('#overlay .pr-pick');
+    for(var pk=0;pk<pks.length;pk++){
+      pks[pk].onchange=function(){
+        var mi=parseInt(this.getAttribute('data-mi'),10);
+        var gm=(g.models||[])[mi];
+        if(gm) gm.promptId=this.value;
       };
     }
     var cbs=document.querySelectorAll('#overlay [data-gm]');
@@ -1896,7 +1951,7 @@ function bindModal(){
         var name=this.getAttribute('data-name');
         var upId=g.upstreamIds[k2];
         if(this.checked){
-          if(!groupModel(g,upId,name)) g.models.push({upstreamId:upId, model:name, name:''});
+          if(!groupModel(g,upId,name)) g.models.push({upstreamId:upId, model:name, name:'', promptId:''});
         }else{
           g.models=(g.models||[]).filter(function(x){return !(x.upstreamId===upId&&x.model===name);});
         }
@@ -1909,36 +1964,24 @@ function bindModal(){
         filterGroupModels(parseInt(this.getAttribute('data-gk'),10),this.value);
       };
     }
-    var prT=document.querySelectorAll('#overlay .pr-toggle');
-    for(var p1=0;p1<prT.length;p1++){
-      prT[p1].onclick=function(){ prToggle(this.getAttribute('data-bkey')); };
-    }
-    var prA=document.querySelectorAll('#overlay .pr-add');
-    for(var p2=0;p2<prA.length;p2++){
-      prA[p2].onclick=function(){ prAddRule(this.getAttribute('data-bkey')); };
-    }
-    var prD=document.querySelectorAll('#overlay .pr-del');
-    for(var p3=0;p3<prD.length;p3++){
-      prD[p3].onclick=function(){
-        prDelRule(this.getAttribute('data-bkey'), parseInt(this.getAttribute('data-ri'),10));
-      };
-    }
-    var prE=document.querySelectorAll('#overlay .pr-find-ed, #overlay .pr-rep-ed');
-    for(var p4=0;p4<prE.length;p4++){
-      prE[p4].oninput=function(){
-        var bk=this.getAttribute('data-bkey');
+  } else if(m.type==='prompt'){
+    var pc=m.data;
+    var pn=document.getElementById('pc_name');
+    if(pn) pn.oninput=function(){ pc.name=this.value; };
+    var pfe=document.querySelectorAll('#overlay .pc-find-ed, #overlay .pc-rep-ed');
+    for(var pe=0;pe<pfe.length;pe++){
+      pfe[pe].oninput=function(){
         var ri=parseInt(this.getAttribute('data-ri'),10);
-        var cut=bk.indexOf('|');
-        if(cut<0) return;
-        var rs=prDraftFor(g, bk.substring(0,cut), bk.substring(cut+1));
-        if(!rs[ri]) return;
-        if(String(this.className).indexOf('pr-find-ed')>=0) rs[ri].find=this.value;
-        else rs[ri].replace=this.value;
+        var r=(pc.rules||[])[ri];
+        if(!r) return;
+        if(String(this.className).indexOf('pc-find-ed')>=0) r.find=this.value;
+        else r.replace=this.value;
       };
     }
   } else if(m.type==='upstream'){
     var u=m.data;
-    var bind=function(id,fn){ var el=document.getElementById(id); if(el) el.oninput=fn; };
+)HTML";
+static const char* kAdminJs7 = R"HTML(    var bind=function(id,fn){ var el=document.getElementById(id); if(el) el.oninput=fn; };
     bind('up_name',function(){ u.name=this.value; });
     bind('up_baseUrl',function(){ u.baseUrl=this.value; });
     bind('up_apiKey',function(){ u.apiKey=this.value; });
@@ -1976,29 +2019,31 @@ function saveGroup(){
   }
   g.upstreamIds=uids;
   var ms=[], seen={};
+  var pcIds={}, pcs=CFG.promptConfigs||[];
+  for(var pi=0;pi<pcs.length;pi++) pcIds[pcs[pi].id]=true;
   for(var k=0;k<g.models.length;k++){
     var gm=g.models[k];
     if(!gm||uids.indexOf(gm.upstreamId)<0||!gm.model) continue;
-    var sig=gm.upstreamId+'\u0000'+gm.model;
+    var pid=gm.promptId||'';
+    if(pid && !pcIds[pid]) pid='';
+    var nm=String(gm.name||'').trim();
+    if(nm===gm.model) nm='';
+    var sig=gm.upstreamId+'\u0000'+gm.model+'\u0000'+nm+'\u0000'+pid;
     if(seen[sig]) continue;
     seen[sig]=true;
-    var nm=String(gm.name||'').trim();
-    ms.push({upstreamId:gm.upstreamId, model:gm.model, name:(nm===gm.model?'':nm)});
+    ms.push({upstreamId:gm.upstreamId, model:gm.model, name:nm, promptId:pid});
   }
   g.models=ms;
-  var rules=collectGroupPromptRules(g);
   var payload=clone(CFG);
   delete payload.usage;
   var list=payload.groups||[];
-)HTML";
-static const char* kAdminJs7 = R"HTML(  var gsave=clone(g);
+  var gsave=clone(g);
   if(MODAL.index===null||MODAL.index===undefined){
     list.push(gsave);
   }else{
     list[MODAL.index]=gsave;
   }
   payload.groups=list;
-  payload.promptRules=rules;
   sendConfig(payload,'分组已保存');
 }
 

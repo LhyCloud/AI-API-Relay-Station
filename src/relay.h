@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <utility>
 
-#define RELAY_VERSION "0.1.0"
+#define RELAY_VERSION "0.1.1"
 
 /* ------------------------------------------------------------------ */
 /* json                                                               */
@@ -153,6 +153,7 @@ struct GroupModel {
     std::string upstreamId;  // 所属上游 id（必须在分组的 upstreamIds 里）
     std::string model;       // 上游模型名
     std::string name;        // 对外名称（不含分组前缀）；空 = 与上游模型同名
+    std::string promptId;    // 提示词配置 id（空 = 不注入）；见 Config::promptConfigs
 };
 
 struct Group {
@@ -188,11 +189,17 @@ struct Settings {
     int resetOffsetMinutes = 0;            // 每日额度/异常的重置时间偏移（相对北京时间 0 点）
 };
 
-// 单个模型的 system 提示词替换规则（只动 system 消息文本；tools / tool 消息一律原样转发）
+// system 提示词替换规则（只动 system 消息文本；tools / tool 消息一律原样转发）
 struct PromptRule {
-    std::string model;     // 对外模型名（带分组前缀，如 WB/deepseek-chat）；"*" 表示全部模型
     std::string find;      // 查找文本；留空 = 整段替换 system 消息
     std::string replace;   // 替换为（find 非空时可留空表示删除）
+};
+
+// 可复用的提示词配置：在「提示词配置」页新建多种，模型绑定时直接选择
+struct PromptConfig {
+    std::string id;
+    std::string name;
+    std::vector<PromptRule> rules;
 };
 
 struct Config {
@@ -200,7 +207,7 @@ struct Config {
     std::vector<Upstream> upstreams;
     std::vector<Group> groups;
     std::vector<User> users;
-    std::vector<PromptRule> promptRules;
+    std::vector<PromptConfig> promptConfigs;
 };
 
 struct UsageBucket {
